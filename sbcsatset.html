@@ -978,7 +978,8 @@
 
         function getAllRoundWebAppUrls() {
             const urls = [WEB_APP_URL_P1];
-            const p2Url = (safeGetStorage('sbc_webAppUrl_P2', WEB_APP_URL_P2_DEFAULT) || WEB_APP_URL_P2_DEFAULT).trim();
+            const savedP2 = (safeGetStorage('sbc_webAppUrl_P2', WEB_APP_URL_P2_DEFAULT) || WEB_APP_URL_P2_DEFAULT).trim();
+            const p2Url = (!savedP2 || savedP2 === WEB_APP_URL_P1) ? WEB_APP_URL_P2_DEFAULT : savedP2;
             if (p2Url && p2Url !== WEB_APP_URL_P1) urls.push(p2Url);
             return urls;
         }
@@ -1020,7 +1021,11 @@
 
         function getActiveWebAppUrl() {
             if (currentRound === 'P2') {
-                return (safeGetStorage('sbc_webAppUrl_P2', WEB_APP_URL_P2_DEFAULT) || WEB_APP_URL_P2_DEFAULT).trim();
+                const savedP2 = (safeGetStorage('sbc_webAppUrl_P2', WEB_APP_URL_P2_DEFAULT) || WEB_APP_URL_P2_DEFAULT).trim();
+                if (!savedP2 || savedP2 === WEB_APP_URL_P1) {
+                    return WEB_APP_URL_P2_DEFAULT;
+                }
+                return savedP2;
             }
             return WEB_APP_URL_P1;
         }
@@ -1064,6 +1069,10 @@
                 showToast("Format URL harus berupa link Google Apps Script Web App (https://script.google.com/macros/s/.../exec).", "warning");
                 return;
             }
+            if (val && val === WEB_APP_URL_P1) {
+                showToast("URL Putaran 2 tidak boleh sama dengan URL Putaran 1!", "error");
+                return;
+            }
             safeSetStorage('sbc_webAppUrl_P2', val);
             closeRound2UrlModal();
             if (val) {
@@ -1078,6 +1087,7 @@
             if (roundCode !== 'P1' && roundCode !== 'P2') return;
             if (roundCode === currentRound) return;
             if (syncTimeout) { clearTimeout(syncTimeout); syncTimeout = null; }
+            activeSyncSessionId++;
             isSyncing = false;
 
             currentRound = roundCode;
@@ -1096,6 +1106,7 @@
             pendingLogQueue = [];
             deletedSkus = new Set();
             doneScSkus = new Set();
+            lockedTallySkus = new Set();
             importedScanFiles = [];
             tempCheckInputs = {};
             selectedPosSkus.clear();
@@ -1259,6 +1270,8 @@
 
         let syncTimeout = null, autoPollingInterval = null;
         let isSyncing = false;
+        let isSessionReady = false;
+        let activeSyncSessionId = 0;
         let activeTabId = 'step2Container';
         let pendingAdminCallback = null;
 
@@ -1467,6 +1480,7 @@
                 }
 
                 if (deletedSkus.has(cleanNew)) deletedSkus.delete(cleanNew);
+                if (lockedTallySkus.has(cleanNew)) { lockedTallySkus.delete(cleanNew); saveLockedTallySkus(); }
 
                 // Jika SKU lama ada di master dan SKU baru belum ada di master, pindahkan; jika SKU baru sudah ada di master, pakai data master SKU baru
                 if (masterSystem[cleanOld]) {
@@ -2129,17 +2143,7 @@
             const sel = document.getElementById('globalCheckInspector');
             if (sel) sel.innerHTML = opts;
 
-            try {
-                localforage.getItem(getStorageKey('deletedSkus', storeCode)).then(val => {
-                    deletedSkus = Array.isArray(val) ? new Set(val) : new Set();
-                });
-                localforage.getItem(getStorageKey('doneScSkus', storeCode)).then(val => {
-                    doneScSkus = Array.isArray(val) ? new Set(val) : new Set();
-                });
-                localforage.getItem(getStorageKey('importedScanFiles', storeCode)).then(val => {
-                    importedScanFiles = Array.isArray(val) ? val : [];
-                });
-            } catch(e) { deletedSkus = new Set(); doneScSkus = new Set(); }
+            // Data deletedSkus, doneScSkus, & importedScanFiles dimuat terpusat melalui await loadFromLocalStorage()
             masterPage = 1; posPage = 1; untallyPage = 1; scanVisibleLimit = 50; posDoneScDateFilter = '';
             renderActiveTabUI();
         }
@@ -2151,12 +2155,18 @@
             updateRoundUI();
             switchTab('step2Container');
             applyStoreConfig(currentStore);
-            await loadFromLocalStorage();
-            restoreFromCloud(false);
+            // Jangan tarik data Cloud sebelum user memilih Cabang & Putaran pada modal login
+            // untuk mencegah respons Putaran 1 bocor masuk ke Putaran 2.
             
             if (autoPollingInterval) clearInterval(autoPollingInterval);
             autoPollingInterval = setInterval(() => {
-                if (document.hidden || isSyncing) return;
+                if (!isSessionReady || document.hidden || isSyncing) return;
+                const storeModal = document.getElementById('storeSelectionModal');
+                const passModal = document.getElementById('passwordModal');
+                const roundModal = document.getElementById('roundSelectionModal');
+                if ((storeModal && !storeModal.classList.contains('hidden')) ||
+                    (passModal && !passModal.classList.contains('hidden')) ||
+                    (roundModal && !roundModal.classList.contains('hidden'))) return;
                 const activeEl = document.activeElement;
                 if (activeEl && (activeEl.id === 'pasteMasterInput' || activeEl.id === 'pasteKeepstockInput' || (activeEl.id && (activeEl.id.startsWith('chk_') || activeEl.id.startsWith('qty_') || activeEl.id.startsWith('user_'))))) return;
                 restoreFromCloud(false);
@@ -2237,6 +2247,7 @@
         }
 
         async function uploadAllDataToCloud() {
+            const reqSessionId = activeSyncSessionId;
             const icon = document.getElementById('syncStatusIcon');
             const label = document.getElementById('syncTextLabel');
             isSyncing = true;
@@ -2245,6 +2256,7 @@
                 const payloadData = buildSaveAllDataPayload(logsToSend);
 
                 const success = await postToCloudAsync(payloadData);
+                if (reqSessionId !== activeSyncSessionId) return;
                 if (success) {
                     if (logsToSend.length > 0) pendingLogQueue = pendingLogQueue.slice(logsToSend.length);
                     if (icon) icon.className = "fa-solid fa-cloud-check text-emerald-400";
@@ -2254,10 +2266,11 @@
                     if (label) label.innerText = "Offline / Retry";
                 }
             } catch (err) {
+                if (reqSessionId !== activeSyncSessionId) return;
                 if (icon) icon.className = "fa-solid fa-triangle-exclamation text-rose-400";
                 if (label) label.innerText = "Retry...";
             } finally {
-                setTimeout(() => { isSyncing = false; }, 1200);
+                setTimeout(() => { if (reqSessionId === activeSyncSessionId) isSyncing = false; }, 1200);
             }
         }
 
@@ -2325,6 +2338,10 @@
             const activeEl = document.activeElement;
             if (!showNotice && activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT')) return; // Mencegah curi fokus
 
+            const reqSessionId = activeSyncSessionId;
+            const reqStore = currentStore;
+            const reqRound = currentRound;
+
             isSyncing = true;
             const icon = document.getElementById('syncStatusIcon');
             const label = document.getElementById('syncTextLabel');
@@ -2337,7 +2354,9 @@
 
             window[callbackName] = function(data) {
                 if (resolved) return;
-                resolved = true; cleanupScript(); processCloudRestoreData(data, showNotice);
+                resolved = true; cleanupScript();
+                if (reqSessionId !== activeSyncSessionId || reqStore !== currentStore || reqRound !== currentRound) return;
+                processCloudRestoreData(data, showNotice, { reqSessionId, reqStore, reqRound });
             };
 
             const skipParam = (!showNotice && masterSkuList.length > 0) ? `&skipMasterIfSame=1&knownMasterCount=${masterSkuList.length}` : '';
@@ -2352,13 +2371,20 @@
             setTimeout(() => { if (!resolved) { cleanupScript(); fetchFallback(); } }, 4500);
 
             async function fetchFallback() {
+                if (reqSessionId !== activeSyncSessionId || reqStore !== currentStore || reqRound !== currentRound) return;
                 try {
-                    const response = await window['fet' + 'ch'](`${activeUrl}?storeCode=${encodeURIComponent(currentStore)}${skipParam}&t=${Date.now()}`);
+                    const response = await window['fet' + 'ch'](`${activeUrl}?storeCode=${encodeURIComponent(reqStore)}${skipParam}&t=${Date.now()}`);
                     const data = await response.json();
-                    if (!resolved) { resolved = true; processCloudRestoreData(data, showNotice); }
+                    if (!resolved) {
+                        resolved = true;
+                        if (reqSessionId !== activeSyncSessionId || reqStore !== currentStore || reqRound !== currentRound) return;
+                        processCloudRestoreData(data, showNotice, { reqSessionId, reqStore, reqRound });
+                    }
                 } catch (err) {
                     if (!resolved) {
-                        resolved = true; isSyncing = false;
+                        resolved = true;
+                        if (reqSessionId !== activeSyncSessionId || reqStore !== currentStore || reqRound !== currentRound) return;
+                        isSyncing = false;
                         if (icon) icon.className = "fa-solid fa-cloud-arrow-down text-sky-400";
                         if (label) label.innerText = "Live Sync";
                         if (showNotice) showToast("Gagal terhubung ke Cloud Google Spreadsheet.", "error");
@@ -2367,7 +2393,10 @@
             }
         }
 
-        function processCloudRestoreData(data, showNotice = false) {
+        function processCloudRestoreData(data, showNotice = false, reqMeta = null) {
+            if (reqMeta && (reqMeta.reqSessionId !== activeSyncSessionId || reqMeta.reqStore !== currentStore || reqMeta.reqRound !== currentRound)) {
+                return;
+            }
             isSyncing = false;
             
             // Simpan element aktif sebelum UI dirender ulang
@@ -2629,7 +2658,12 @@
 
                 if (icon) icon.className = "fa-solid fa-cloud-check text-emerald-400";
                 if (label) label.innerText = "Live Sync";
-                if (showNotice) showToast(`Sinkronisasi berhasil! Data aman terintegrasi tanpa ada yang hilang.`, 'success');
+                const cloudScanEmpty = (!Array.isArray(data.rawScanning) || data.rawScanning.length === 0) && (!Array.isArray(data.posData) || data.posData.length === 0);
+                if (showNotice && currentRound === 'P2' && cloudScanEmpty && rawScanning.length > 0) {
+                    showToast(`Cloud Putaran 2 masih kosong (0 scan), tetapi cache lokal memiliki ${rawScanning.length.toLocaleString('id-ID')} SKU. Jika ini sisa cache lama, klik 'Hapus Semua' di Step 2.`, 'warning');
+                } else if (showNotice) {
+                    showToast(`Sinkronisasi berhasil! Data aman terintegrasi tanpa ada yang hilang.`, 'success');
+                }
             } else {
                 if (icon) icon.className = "fa-solid fa-cloud-check text-emerald-400";
                 if (label) label.innerText = "Live Sync";
@@ -3185,17 +3219,17 @@
                     htmlBuffer.push(`
                         <tr class="hover:bg-slate-900/60 transition-colors ${rowBgClass}">
                             <td class="p-2 border-r border-slate-800/80 text-center">
-                                <input type="checkbox" data-sku="${item.sku}" onchange="togglePosSkuSelect('${item.sku}', this.checked)" ${selectedPosSkus.has(item.sku) ? 'checked' : ''} class="pos-row-checkbox rounded bg-slate-900 border-slate-700 text-sky-500 focus:ring-0 cursor-pointer">
+                                <input type="checkbox" data-sku="${item.sku}" onchange="togglePosSkuSelect('${escapeJsAttr(item.sku)}', this.checked)" ${selectedPosSkus.has(item.sku) ? 'checked' : ''} class="pos-row-checkbox rounded bg-slate-900 border-slate-700 text-sky-500 focus:ring-0 cursor-pointer">
                             </td>
                             <td class="p-2 border-r border-slate-800/80 text-center text-slate-500 font-medium">${idx + 1}</td>
                             
                             <td class="p-2 border-r border-slate-800/80 text-center font-bold text-amber-300 whitespace-nowrap ${isLocked ? 'opacity-80' : 'cursor-pointer hover:bg-slate-800'}" 
-                                ${isLocked ? 'title="Terkunci Permanen"' : `onclick="secureEditData('${item.sku}', 'rackScan')" title="Klik untuk Edit Rak"`}>
+                                ${isLocked ? 'title="Terkunci Permanen"' : `onclick="secureEditData('${escapeJsAttr(item.sku)}', 'rackScan')" title="Klik untuk Edit Rak"`}>
                                 ${item.rack || '-'} ${isLocked ? lockIconHtml : '<i class="fa-solid fa-pencil text-[9px] text-amber-500/50 ml-1 no-print"></i>'}
                             </td>
                             
                             <td class="p-2 border-r border-slate-800/80 font-mono text-sky-400 font-bold whitespace-nowrap ${isLocked ? 'opacity-80' : 'cursor-pointer hover:bg-slate-800'}" 
-                                ${isLocked ? 'title="Terkunci Permanen"' : `onclick="secureEditData('${item.sku}', 'sku')" title="Klik untuk Edit SKU"`}>
+                                ${isLocked ? 'title="Terkunci Permanen"' : `onclick="secureEditData('${escapeJsAttr(item.sku)}', 'sku')" title="Klik untuk Edit SKU"`}>
                                 ${item.sku} ${isLocked ? lockIconHtml : '<i class="fa-solid fa-pencil text-[9px] text-sky-500/50 ml-1 no-print"></i>'}
                             </td>
                             
@@ -3203,10 +3237,10 @@
                             <td class="p-2 border-r border-slate-800/80 text-center font-bold text-sky-300">${item.sys}</td>
                             
                             <td class="p-2 border-r border-slate-800/80 text-center">
-                                <input type="number" min="0" ${isLocked ? 'disabled' : ''} onchange="secureUpdateFisikKeepstock(this, '${item.sku}', 'scan')" value="${item.fisikScan}" class="w-14 px-1 py-1 bg-[#050914] border border-slate-700 focus:border-sky-500 rounded text-center text-xs font-bold text-slate-200 outline-none transition-colors disabled:opacity-50">
+                                <input type="number" min="0" ${isLocked ? 'disabled' : ''} onchange="secureUpdateFisikKeepstock(this, '${escapeJsAttr(item.sku)}', 'scan')" value="${item.fisikScan}" class="w-14 px-1 py-1 bg-[#050914] border border-slate-700 focus:border-sky-500 rounded text-center text-xs font-bold text-slate-200 outline-none transition-colors disabled:opacity-50">
                             </td>
                             <td class="p-2 border-r border-slate-800/80 text-center whitespace-nowrap">
-                                <input type="number" min="0" ${isLocked ? 'disabled' : ''} onchange="secureUpdateFisikKeepstock(this, '${item.sku}', 'keep')" value="${item.keepQty}" class="w-14 px-1 py-1 bg-[#050914] border border-slate-700 focus:border-amber-500 rounded text-center text-xs font-bold text-amber-400 outline-none transition-colors mb-0.5 disabled:opacity-50">
+                                <input type="number" min="0" ${isLocked ? 'disabled' : ''} onchange="secureUpdateFisikKeepstock(this, '${escapeJsAttr(item.sku)}', 'keep')" value="${item.keepQty}" class="w-14 px-1 py-1 bg-[#050914] border border-slate-700 focus:border-amber-500 rounded text-center text-xs font-bold text-amber-400 outline-none transition-colors mb-0.5 disabled:opacity-50">
                                 <div class="text-[8px] text-slate-400 truncate max-w-[60px] mx-auto" title="${item.keepCtns}">${item.keepQty > 0 && item.keepCtns !== '-' ? item.keepCtns : ''}</div>
                             </td>
                             
@@ -3313,7 +3347,7 @@
             if (rackPrefixArray.length > 0 && !isPrintingUntally) {
                 const btnList = rackPrefixArray.map(prefix => {
                     if (prefix === activeRackFilter) return `<button type="button" onclick="clearUntallyRackFilter()" class="bg-amber-400 text-slate-950 text-[10px] px-2.5 py-1 rounded-lg border border-amber-400 transition-all font-bold shadow-md">${prefix}</button>`;
-                    return `<button type="button" onclick="setUntallyRackFilter('${prefix}')" class="bg-amber-500/20 hover:bg-amber-400 hover:text-slate-950 text-amber-300 text-[10px] px-2.5 py-1 rounded-lg border border-amber-500/30 transition-all font-bold">${prefix}</button>`;
+                    return `<button type="button" onclick="setUntallyRackFilter('${escapeJsAttr(prefix)}')" class="bg-amber-500/20 hover:bg-amber-400 hover:text-slate-950 text-amber-300 text-[10px] px-2.5 py-1 rounded-lg border border-amber-500/30 transition-all font-bold">${prefix}</button>`;
                 }).join('');
                 const clearBtn = activeRackFilter ? `<button type="button" onclick="clearUntallyRackFilter()" class="bg-rose-500/20 hover:bg-rose-500 hover:text-white text-rose-300 text-[10px] px-2.5 py-1 rounded-lg border border-rose-500/30 transition-all font-bold ml-2 flex items-center gap-1"><i class="fa-solid fa-xmark"></i> Clear</button>` : '';
                 buttonsHtml = `<div class="flex flex-wrap items-center gap-2 mb-3 no-print"><span class="text-[11px] font-bold text-slate-400"><i class="fa-solid fa-filter"></i> Filter per Rak:</span>${btnList}${clearBtn}</div>`;
@@ -3355,24 +3389,24 @@
                 htmlBuffer.push(`
                     <tr class="border border-slate-800 hover:bg-slate-900/50">
                         <td class="p-2 border border-slate-800 text-center text-slate-400">${index + 1}</td>
-                        <td class="p-2 border border-slate-800 text-center font-bold text-slate-300 cursor-pointer hover:bg-slate-700" onclick="secureEditData('${item.sku}', 'rackMaster')" title="Edit Rak Tarikan">
+                        <td class="p-2 border border-slate-800 text-center font-bold text-slate-300 cursor-pointer hover:bg-slate-700" onclick="secureEditData('${escapeJsAttr(item.sku)}', 'rackMaster')" title="Edit Rak Tarikan">
                             ${item.rackMaster || '-'} <i class="fa-solid fa-pencil text-[9px] text-slate-500 ml-1 no-print"></i>
                         </td>
-                        <td class="p-2 border border-slate-800 text-center font-bold text-amber-300 cursor-pointer hover:bg-slate-700" onclick="secureEditData('${item.sku}', 'rackScan')" title="Edit Rak Scanning">
+                        <td class="p-2 border border-slate-800 text-center font-bold text-amber-300 cursor-pointer hover:bg-slate-700" onclick="secureEditData('${escapeJsAttr(item.sku)}', 'rackScan')" title="Edit Rak Scanning">
                             ${item.rackScan || '-'} <i class="fa-solid fa-pencil text-[9px] text-amber-500/50 ml-1 no-print"></i>
                         </td>
-                        <td class="p-2 border border-slate-800 font-mono text-sky-400 font-bold cursor-pointer hover:bg-slate-700" onclick="secureEditData('${item.sku}', 'sku')" title="Edit SKU">
+                        <td class="p-2 border border-slate-800 font-mono text-sky-400 font-bold cursor-pointer hover:bg-slate-700" onclick="secureEditData('${escapeJsAttr(item.sku)}', 'sku')" title="Edit SKU">
                             ${item.sku} <i class="fa-solid fa-pencil text-[9px] text-sky-500/50 ml-1 no-print"></i>
                         </td>
                         <td class="p-2 border border-slate-800 text-slate-200 truncate max-w-[160px] md:max-w-[240px] xl:max-w-[320px] uppercase font-medium" title="${item.desc}">${item.desc}</td>
                         <td class="p-2 border border-slate-800 text-center text-sky-300">${item.sys}</td>
                         <td class="p-2 border border-slate-800 text-center">
                             <span class="print-only hidden font-bold text-[9px]">${item.fisikScan}</span>
-                            <input type="number" min="0" onchange="secureUpdateFisikKeepstock(this, '${item.sku}', 'scan')" value="${item.fisikScan}" class="w-14 px-1 py-1 bg-[#050914] border border-slate-700 focus:border-sky-500 rounded text-center text-xs font-bold text-slate-300 outline-none transition-colors no-print">
+                            <input type="number" min="0" onchange="secureUpdateFisikKeepstock(this, '${escapeJsAttr(item.sku)}', 'scan')" value="${item.fisikScan}" class="w-14 px-1 py-1 bg-[#050914] border border-slate-700 focus:border-sky-500 rounded text-center text-xs font-bold text-slate-300 outline-none transition-colors no-print">
                         </td>
                         <td class="p-2 border border-slate-800 text-center">
                             <span class="print-only hidden font-bold text-[9px]">${item.keepQty > 0 ? item.keepQty : 0}</span>
-                            <input type="number" min="0" onchange="secureUpdateFisikKeepstock(this, '${item.sku}', 'keep')" value="${item.keepQty}" class="w-14 px-1 py-1 bg-[#050914] border border-slate-700 focus:border-amber-500 rounded text-center text-xs font-bold text-amber-400 outline-none transition-colors mb-0.5 no-print">
+                            <input type="number" min="0" onchange="secureUpdateFisikKeepstock(this, '${escapeJsAttr(item.sku)}', 'keep')" value="${item.keepQty}" class="w-14 px-1 py-1 bg-[#050914] border border-slate-700 focus:border-amber-500 rounded text-center text-xs font-bold text-amber-400 outline-none transition-colors mb-0.5 no-print">
                             <div class="text-[8px] text-slate-400 truncate max-w-[60px] mx-auto" title="${item.keepCtns}">${item.keepQty > 0 && item.keepCtns !== '-' ? item.keepCtns : ''}</div>
                         </td>
                         <td class="p-2 border border-slate-800 text-center text-emerald-400 font-bold">${item.fisik}</td>
@@ -3382,7 +3416,7 @@
                         <td class="p-2 border border-slate-800 text-center">${renderCheckCellTable(globalIndex, 3, item.check3, item.check2 !== null, item.sku, (item.check2 && item.check2.qty !== undefined) ? item.check2.qty : ((item.check1 && item.check1.qty !== undefined) ? item.check1.qty : item.fisikScan))}</td>
                         <td class="p-2 border border-slate-800 text-center whitespace-nowrap">
                             ${((item.check3 !== null) || (tempCheckInputs[`chk_3_${item.sku}`] !== undefined && tempCheckInputs[`chk_3_${item.sku}`] !== '')) ? `
-                                <button type="button" onclick="finalizeDoneSc('${item.sku}')" class="bg-teal-500/20 hover:bg-teal-500 hover:text-slate-950 text-teal-300 border border-teal-500/40 font-bold text-[10px] px-2.5 py-1 rounded-lg flex items-center justify-center gap-1 shadow-sm transition-all uppercase tracking-wider mx-auto" title="DONE SC SKU ${item.sku}">
+                                <button type="button" onclick="finalizeDoneSc('${escapeJsAttr(item.sku)}')" class="bg-teal-500/20 hover:bg-teal-500 hover:text-slate-950 text-teal-300 border border-teal-500/40 font-bold text-[10px] px-2.5 py-1 rounded-lg flex items-center justify-center gap-1 shadow-sm transition-all uppercase tracking-wider mx-auto" title="DONE SC SKU ${item.sku}">
                                     <i class="fa-solid fa-circle-check text-xs text-teal-400"></i> DONE SC
                                 </button>
                                 <span class="print-only hidden text-[9px] font-bold text-center">DONE SC</span>
@@ -3429,7 +3463,7 @@
                     : '';
                 return `
                     <div class="no-print">
-                        <button type="button" onclick="editCheckData('${sku}', ${checkNum})" class="w-full bg-emerald-500/10 hover:bg-emerald-500/30 border border-emerald-500/50 rounded-lg p-1.5 flex flex-col items-center justify-center transition-all cursor-pointer group" title="${rawTime ? 'Waktu input: ' + rawTime + ' — ' : ''}Klik untuk edit/hapus">
+                        <button type="button" onclick="editCheckData('${escapeJsAttr(sku)}', ${checkNum})" class="w-full bg-emerald-500/10 hover:bg-emerald-500/30 border border-emerald-500/50 rounded-lg p-1.5 flex flex-col items-center justify-center transition-all cursor-pointer group" title="${rawTime ? 'Waktu input: ' + rawTime + ' — ' : ''}Klik untuk edit/hapus">
                             <div class="font-black text-[12px] text-emerald-400 group-hover:text-emerald-300">Qty: ${checkData.qty} <i class="fa-solid fa-pencil text-[9px] ml-1 opacity-50"></i></div>
                             <div class="text-[8px] text-emerald-200/60 uppercase mt-0.5">${checkData.inspector}</div>
                             ${timeBadgeHtml}
@@ -3452,8 +3486,8 @@
             if (checkNum === 2 || checkNum === 3) {
                 return `
                     <div class="no-print flex items-center justify-center gap-1.5">
-                        <input type="number" id="${inputId}" value="${currentVal}" min="0" oninput="onCheckInputChanged('${sku}', ${checkNum}, this.value, ${prevQty})" onkeydown="if(event.key==='Enter') processGlobalCheckSubmit()" placeholder="Qty.." class="w-14 px-1.5 py-2 bg-[#050914] border-2 ${isSameAsPrev ? 'border-emerald-500/80' : 'border-slate-700'} rounded-lg text-xs text-center font-black text-sky-400 outline-none focus:border-sky-500 focus:shadow-[0_0_8px_rgba(14,165,233,0.3)] transition-all">
-                        <button type="button" id="btn_chk_${checkNum}_${sku}" onclick="autoFillCheckQty('${sku}', ${checkNum}, ${prevQty})" class="h-8 w-8 ${isSameAsPrev ? 'bg-emerald-500 text-slate-950 font-bold border-emerald-400' : 'bg-emerald-500/20 hover:bg-emerald-500 hover:text-slate-950 text-emerald-400 border-emerald-500/40'} border rounded-lg flex items-center justify-center transition-all active:scale-90 shadow-sm shrink-0" title="Ceklis jika Qty sama dengan sebelumnya (${prevQty})">
+                        <input type="number" id="${inputId}" value="${currentVal}" min="0" oninput="onCheckInputChanged('${escapeJsAttr(sku)}', ${checkNum}, this.value, ${prevQty})" onkeydown="if(event.key==='Enter') processGlobalCheckSubmit()" placeholder="Qty.." class="w-14 px-1.5 py-2 bg-[#050914] border-2 ${isSameAsPrev ? 'border-emerald-500/80' : 'border-slate-700'} rounded-lg text-xs text-center font-black text-sky-400 outline-none focus:border-sky-500 focus:shadow-[0_0_8px_rgba(14,165,233,0.3)] transition-all">
+                        <button type="button" id="btn_chk_${checkNum}_${sku}" onclick="autoFillCheckQty('${escapeJsAttr(sku)}', ${checkNum}, ${prevQty})" class="h-8 w-8 ${isSameAsPrev ? 'bg-emerald-500 text-slate-950 font-bold border-emerald-400' : 'bg-emerald-500/20 hover:bg-emerald-500 hover:text-slate-950 text-emerald-400 border-emerald-500/40'} border rounded-lg flex items-center justify-center transition-all active:scale-90 shadow-sm shrink-0" title="Ceklis jika Qty sama dengan sebelumnya (${prevQty})">
                             <i class="fa-solid fa-check text-xs"></i>
                         </button>
                     </div>
@@ -4333,6 +4367,8 @@
         async function selectRoundAfterLogin(roundCode) {
             if (roundCode !== 'P1' && roundCode !== 'P2') return;
             if (syncTimeout) { clearTimeout(syncTimeout); syncTimeout = null; }
+            activeSyncSessionId++;
+            isSessionReady = true;
             isSyncing = false;
 
             currentRound = roundCode;
@@ -4354,6 +4390,7 @@
             pendingLogQueue = [];
             deletedSkus = new Set();
             doneScSkus = new Set();
+            lockedTallySkus = new Set();
             importedScanFiles = [];
             tempCheckInputs = {};
             selectedPosSkus.clear();
@@ -4365,12 +4402,12 @@
             applyStoreConfig(currentStore);
             updateRoundUI();
             const roundLabel = currentRound === 'P2' ? 'Putaran 2' : 'Putaran 1';
-            recordActivity('LOGIN_STORE', currentStore, `Masuk ke sesi operasional cabang ${currentStore} (${roundLabel})`, 'PETUGAS');
             await loadFromLocalStorage();
+            recordActivity('LOGIN_STORE', currentStore, `Masuk ke sesi operasional cabang ${currentStore} (${roundLabel})`, 'PETUGAS');
             restoreFromCloud(false);
             showToast(`Masuk Cabang ${currentStore} — ${roundLabel}`, 'success');
         }
-        function openStoreSelector() { document.getElementById('storeSelectionModal').classList.remove('hidden'); }
+        function openStoreSelector() { activeSyncSessionId++; isSessionReady = false; document.getElementById('storeSelectionModal').classList.remove('hidden'); }
         function openActivityLogModal() { const badge = document.getElementById('lblLogStoreBadge'); const targetSheet = document.getElementById('lblLogSheetTarget'); if (badge) badge.innerText = currentStore; if (targetSheet) targetSheet.innerText = `LOG_${currentStore}`; document.getElementById('activityLogModal').classList.remove('hidden'); renderActivityLogTable(); }
         function closeActivityLogModal() { document.getElementById('activityLogModal').classList.add('hidden'); }
         function setLogFilter(mode) { logFilterMode = mode; const btnMap = { 'ALL': 'btnLogFilterAll', 'MASTER': 'btnLogFilterMaster', 'SCAN': 'btnLogFilterScan', 'UNTALLY': 'btnLogFilterUntally' }; Object.keys(btnMap).forEach(k => { const el = document.getElementById(btnMap[k]); if (!el) return; el.className = (k === mode) ? "px-2.5 py-1 rounded-lg font-bold bg-indigo-500 text-slate-950 transition-all" : "px-2.5 py-1 rounded-lg font-bold text-slate-400 hover:text-white transition-all"; }); renderActivityLogTable(); }
@@ -4537,7 +4574,7 @@
                 });
             }
         }
-        function clearScanLogs() { if (rawScanning.length === 0 && rawScanRecords.length === 0) return; requestAdminAction('Hapus Semua Riwayat Scan', `Masukkan password admin untuk MENGHAPUS SEMUA riwayat scan cabang ${currentStore}:`, () => { recordActivity('RESET_SCAN', 'SEMUA_SCAN', `Pengosongan riwayat scan cabang ${currentStore}`, 'ADMIN'); rawScanning = []; rawScanRecords = []; importedScanFiles = []; saveImportedScanFiles(); rebuildScanIndexMap(); processToPOS(); renderScanHistory(); saveToLocalStorage(true, false); postToCloudAsync({ action: "clearScanData", storeCode: currentStore }); showToast('Seluruh riwayat scan telah dibersihkan.', 'warning'); }); }
+        function clearScanLogs() { if (rawScanning.length === 0 && rawScanRecords.length === 0) return; requestAdminAction('Hapus Semua Riwayat Scan', `Masukkan password admin untuk MENGHAPUS SEMUA riwayat scan cabang ${currentStore} (${currentRound === 'P2' ? 'Putaran 2' : 'Putaran 1'}):`, () => { recordActivity('RESET_SCAN', 'SEMUA_SCAN', `Pengosongan riwayat scan cabang ${currentStore}`, 'ADMIN'); rawScanning = []; rawScanRecords = []; posData = []; doneScSkus.clear(); saveDoneScSkus(); lockedTallySkus.clear(); saveLockedTallySkus(); importedScanFiles = []; saveImportedScanFiles(); rebuildScanRecordsMap(); rebuildScanIndexMap(); processToPOS(); renderActiveTabUI(); saveToLocalStorage(true, false); postToCloudAsync({ action: "clearScanData", storeCode: currentStore }); showToast('Seluruh riwayat scan telah dibersihkan.', 'warning'); }); }
         
         let pendingImportFile = null;
         let pendingImportHash = "";
