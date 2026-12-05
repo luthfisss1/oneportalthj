@@ -2419,7 +2419,7 @@
                         if (!showNotice && manualEditedKeepstock.has(sku)) continue;
                         if (keepstockMap[sku]) {
                             if (!showNotice && keepstockMap[sku].manualEdited) continue;
-                            keepstockMap[sku].qty = Math.max(keepstockMap[sku].qty, kMap[sku].qty);
+                            keepstockMap[sku].qty = showNotice ? kMap[sku].qty : Math.max(keepstockMap[sku].qty, kMap[sku].qty);
                             kMap[sku].ctns.forEach(c => {
                                 if (c !== '-' && !keepstockMap[sku].ctns.includes(c)) keepstockMap[sku].ctns.push(c);
                             });
@@ -2434,6 +2434,10 @@
                     });
                 }
 
+                if (showNotice) {
+                    rawScanRecords = [];
+                    manualEditedKeepstock.clear();
+                }
                 rebuildScanRecordsMap();
 
                 // SMART MERGE SCANNING (ANTI DATA HILANG / BERKURANG)
@@ -2469,9 +2473,10 @@
                             const exist = mergedScanningMap.get(sku);
                             const lQty = Number(exist.inputScanQty !== undefined ? exist.inputScanQty : exist.qty) || 0;
                             
-                            if (!doneScSkus.has(sku) && (showNotice || !exist.manualEdited) && cQty > lQty) {
+                            if (!doneScSkus.has(sku) && (showNotice || (!exist.manualEdited && cQty > lQty))) {
                                 exist.qty = cQty;
                                 exist.inputScanQty = cQty;
+                                if (showNotice) exist.manualEdited = false;
                                 exist.scanTime = stripScanMetaTag(cItem.scanTime || exist.scanTime);
                             }
                             
