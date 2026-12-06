@@ -460,7 +460,7 @@
                 <div class="bg-[#0b1120] p-3 rounded-xl border border-slate-800/80">
                     <span class="text-[10px] text-rose-400 font-semibold block mb-1">Belum Scan</span>
                     <span id="statRemainingSKU" class="text-base font-bold text-rose-400">0</span>
-                    <span class="text-[9px] text-slate-500 block mt-0.5">Master Berstok (Sys/KS &gt; 0)</span>
+                    <span class="text-[9px] text-slate-500 block mt-0.5">Master Berstok (Sys &gt; 0, Non-KS)</span>
                 </div>
                 <div class="bg-[#0b1120] p-3 rounded-xl border border-slate-800/80">
                     <span class="text-[10px] text-sky-400 font-semibold block mb-1">Total Fisik</span>
@@ -838,9 +838,6 @@
                         <button id="btnDownloadVerifyABM" onclick="downloadVerifyABMToExcel()" disabled class="bg-slate-800 text-slate-500 text-xs px-3 py-1.5 rounded-xl border border-slate-700/80 font-bold transition-all">
                             <i class="fa-solid fa-download"></i> ABM
                         </button>
-                        <button type="button" onclick="recoverAndLockTallyDoneScNow()" class="bg-emerald-500/20 hover:bg-emerald-500 hover:text-slate-950 text-emerald-300 text-xs px-3 py-1.5 rounded-xl border border-emerald-500/40 font-bold transition-all flex items-center gap-1.5" title="Pulihkan SKU yang sudah TALLY / DONE SC dan kunci permanen agar tidak berubah oleh Keepstock/Master">
-                            <i class="fa-solid fa-lock"></i> Pulihkan &amp; Lock Tally/SC
-                        </button>
                         <button type="button" onclick="recoverMissingChecksNow()" class="bg-indigo-500/20 hover:bg-indigo-500 hover:text-slate-950 text-indigo-300 text-xs px-3 py-1.5 rounded-xl border border-indigo-500/40 font-bold transition-all flex items-center gap-1.5" title="Pulihkan data Check 1 / Verify MP / ABM CHECK dari Cloud & Log Aktivitas">
                             <i class="fa-solid fa-clock-rotate-left"></i> Pulihkan Check
                         </button>
@@ -1202,6 +1199,24 @@
             try { localforage.setItem(getStorageKey('lockedSnapshots'), lockedSnapshots); } catch (e) {}
         }
 
+        function unlockSkuLocks(skuOrList, includeDoneSc = true) {
+            const list = Array.isArray(skuOrList) ? skuOrList : [skuOrList];
+            let changedTally = false, changedDone = false, changedSnap = false;
+            for (let i = 0; i < list.length; i++) {
+                const s = cleanSkuValue(list[i]);
+                if (!s) continue;
+                if (lockedTallySkus.has(s)) { lockedTallySkus.delete(s); changedTally = true; }
+                if (includeDoneSc && doneScSkus.has(s)) { doneScSkus.delete(s); changedDone = true; }
+                if (lockedSnapshots && Object.prototype.hasOwnProperty.call(lockedSnapshots, s)) {
+                    delete lockedSnapshots[s];
+                    changedSnap = true;
+                }
+            }
+            if (changedTally) saveLockedTallySkus();
+            if (changedDone) saveDoneScSkus();
+            if (changedSnap) saveLockedSnapshots();
+        }
+
         function lockSkuSnapshot(sku, itemObj, forcedStatus = null) {
             const clean = cleanSkuValue(sku);
             if (!clean || !itemObj) return;
@@ -1439,11 +1454,11 @@
                         let modalTitle = 'Otorisasi Edit';
                         let modalDesc = `Masukkan password admin untuk mengubah ${titleField} ke "${cleanTarget}".`;
                         if (field === 'sku') {
-                            const existingTally = posData.find(p => p && cleanSkuValue(p.sku) === cleanTarget && p.status === 'TALLY');
-                            if (existingTally) {
-                                modalTitle = 'Peringatan: SKU Sudah TALLY';
-                                modalDesc = `PERINGATAN: SKU ${cleanTarget} sudah ada di daftar TALLY (Sys: ${existingTally.sys}, Fisik: ${existingTally.fisik}, Rak: ${existingTally.rack || '-'}). Masukkan password admin jika tetap ingin menggabungkan Qty ke SKU ini.`;
-                                showToast(`PERINGATAN: SKU ${cleanTarget} sudah ada di daftar TALLY (Sys: ${existingTally.sys}, Fisik: ${existingTally.fisik})!`, 'warning');
+                            const lockedTargets = getLockedSkus();
+                            if (doneScSkus.has(cleanTarget) || lockedTargets.has(cleanTarget)) {
+                                const statusLbl = doneScSkus.has(cleanTarget) ? 'DONE SC' : 'TALLY';
+                                showToast(`Ditolak: SKU ${cleanTarget} sudah berstatus ${statusLbl} (terkunci permanen) dan tidak dapat digabung/diubah.`, 'error');
+                                return;
                             }
                         }
                         requestAdminAction(modalTitle, modalDesc, () => {
@@ -1462,13 +1477,15 @@
             rebuildScanIndexMap();
 
             if (field === 'sku') {
-                if (doneScSkus.has(cleanNew)) {
-                    showToast(`Gagal: SKU ${cleanNew} sudah berstatus DONE SC (terkunci permanen).`, "error");
+                const lockedTargets = getLockedSkus();
+                if (doneScSkus.has(cleanNew) || lockedTargets.has(cleanNew)) {
+                    const statusLbl = doneScSkus.has(cleanNew) ? 'DONE SC' : 'TALLY';
+                    showToast(`Gagal: SKU ${cleanNew} sudah berstatus ${statusLbl} (terkunci permanen) dan tidak dapat diubah.`, "error");
                     return;
                 }
 
                 if (deletedSkus.has(cleanNew)) deletedSkus.delete(cleanNew);
-                if (lockedTallySkus.has(cleanNew)) { lockedTallySkus.delete(cleanNew); saveLockedTallySkus(); }
+                unlockSkuLocks(cleanOld, false);
 
                 // Jika SKU lama ada di master dan SKU baru belum ada di master, pindahkan; jika SKU baru sudah ada di master, pakai data master SKU baru
                 if (masterSystem[cleanOld]) {
@@ -1715,6 +1732,7 @@
                 const skuSet = new Set(cleanSkus);
                 cleanSkus.forEach(s => deletedSkus.add(s));
                 saveDeletedSkus();
+                unlockSkuLocks(cleanSkus, true);
 
                 // 1. Bersihkan dari rawScanning (putaran aktif saja; Master & Keepstock bersama tetap aman)
                 rawScanning = rawScanning.filter(r => {
@@ -1772,8 +1790,11 @@
             const labelText = targetSku || '(SKU Kosong / Anomali)';
             requestAdminAction('Hapus SKU dari POS', `Masukkan password admin untuk menghapus data scan & POS SKU ${labelText} pada putaran aktif (Master & Keepstock bersama tetap aman).`, async () => {
                 lastLocalEditAt = Date.now();
-                // 1. Daftarkan ke deletedSkus agar tidak dipulihkan saat auto-polling cloud
-                if (targetSku) deletedSkus.add(targetSku);
+                // 1. Daftarkan ke deletedSkus & bersihkan kunci TALLY/DONE SC agar tidak nyangkut jika di-scan ulang
+                if (targetSku) {
+                    deletedSkus.add(targetSku);
+                    unlockSkuLocks(targetSku, true);
+                }
                 saveDeletedSkus();
                 if (!targetSku && globalIdx >= 0 && globalIdx < rawScanning.length) {
                     rawScanning.splice(globalIdx, 1);
@@ -2404,6 +2425,7 @@
                     }
                     if (delAdded) {
                         saveDeletedSkus();
+                        unlockSkuLocks(Array.from(deletedSkus), true);
                         rawScanning = rawScanning.filter(r => !deletedSkus.has(cleanSkuValue(r && r.sku)));
                         rawScanRecords = rawScanRecords.filter(r => !deletedSkus.has(cleanSkuValue(r && r.sku)));
                         posData = posData.filter(p => !deletedSkus.has(cleanSkuValue(p && p.sku)));
@@ -2430,6 +2452,7 @@
                     saveTempCheckInputs();
                     saveDoneScSkus();
                     saveLockedTallySkus();
+                    saveLockedSnapshots();
                     saveImportedScanFiles();
                     clearedStaleLocalByCloud = true;
                 }
@@ -2442,7 +2465,7 @@
                         for (let i = 0; i < incomingKeys.length; i++) {
                             const k = incomingKeys[i];
                             const cleanKey = String(k || '').trim();
-                            if (cleanKey && !deletedSkus.has(cleanKey)) {
+                            if (cleanKey) {
                                 cleanMaster[cleanKey] = data.masterSystem[k];
                             }
                         }
@@ -2496,7 +2519,7 @@
                     for (let i = 0; i < data.keepstockData.length; i++) {
                         const row = data.keepstockData[i];
                         const sku = cleanSkuValue(row && row.sku);
-                        if (!sku || deletedSkus.has(sku)) continue;
+                        if (!sku) continue;
                         if (!showNotice && lockedSkusBeforeKs.has(sku)) continue;
                         const qty = Number(row.qty) || 0;
                         const rowCtns = normalizeCtnList(row.ctn);
@@ -2579,7 +2602,7 @@
                             const exist = mergedScanningMap.get(sku);
                             const lQty = Number(exist.inputScanQty !== undefined ? exist.inputScanQty : exist.qty) || 0;
                             
-                            if (!doneScSkus.has(sku) && (showNotice || (!exist.manualEdited && cQty > lQty))) {
+                            if (!doneScSkus.has(sku) && !lockedTallySkus.has(sku) && (showNotice || (!exist.manualEdited && cQty > lQty))) {
                                 exist.qty = cQty;
                                 exist.inputScanQty = cQty;
                                 exist.isPureScan = true;
@@ -2672,9 +2695,16 @@
                         }
 
                         // Pastikan SKU yang punya data Check / DONE SC / fisikScan di POS tidak terhapus saat processToPOS()
+                        // (Hindari menarik angka Keepstock menjadi Fisik Scan untuk SKU khusus Keepstock)
                         const latestChk = pItem.check3 || pItem.check2 || pItem.check1;
-                        const recoveredQty = latestChk ? Number(latestChk.qty) : (Number(cP.fisikScan) || Number(cP.fisik) || 0);
-                        if (!existingScanSkuSet.has(cSku) && (latestChk || pItem.status === "DONE SC" || recoveredQty > 0)) {
+                        const hasExplicitScan = (cP.fisikScan !== undefined && cP.fisikScan !== null && String(cP.fisikScan).trim() !== '');
+                        const metaScanInfo = extractScanMetaTag(cP.scanTime);
+                        const explicitScanQty = hasExplicitScan
+                            ? Math.max(0, Number(cP.fisikScan) || 0)
+                            : (metaScanInfo ? Math.max(0, metaScanInfo.scanQty) : Math.max(0, (Number(cP.fisik) || 0) - (Number(cP.keepQty) || 0)));
+                        const recoveredQty = latestChk ? Math.max(0, Number(latestChk.qty) || 0) : explicitScanQty;
+                        const hasKeepstockEntry = !!(keepstockMap[cSku] && Number(keepstockMap[cSku].qty) > 0);
+                        if (!existingScanSkuSet.has(cSku) && (recoveredQty > 0 || (!hasKeepstockEntry && (latestChk || pItem.status === "DONE SC")))) {
                             rawScanning.push({
                                 rack: String(cP.rackScan || cP.rack || '-').trim(),
                                 sku: cSku,
@@ -3050,17 +3080,20 @@
             if (badgeKs) badgeKs.innerText = `${ksKeys.length.toLocaleString('id-ID')} SKU (${totalKeepUnits.toLocaleString('id-ID')} Unit)`;
 
             let remainingMaster = 0;
+            let keepOnlyInMaster = 0;
             for (let i = 0; i < masterSkuList.length; i++) {
                 const mSku = masterSkuList[i];
                 if (scanIndexMap.has(mSku)) continue;
                 const mSys = Number(masterSystem[mSku]?.sys) || 0;
                 const mKeep = Number(keepstockMap[mSku]?.qty) || 0;
-                if (mSys === 0 && mKeep === 0) continue; // Sys 0, Input 0, Keepstock 0 tidak dihitung Belum Scan
+                if (mKeep > 0) { keepOnlyInMaster++; continue; } // SKU yang sudah ada di Keepstock tidak masuk Belum Scan
+                if (mSys === 0) continue; // Sys 0, Input 0, Keepstock 0 tidak dihitung Belum Scan
                 remainingMaster++;
             }
 
             const totalScannedUnique = rawScanning.length;
-            const totalActiveMaster = scannedInMaster + remainingMaster;
+            const coveredInMaster = scannedInMaster + keepOnlyInMaster;
+            const totalActiveMaster = coveredInMaster + remainingMaster;
             const totalCombinedPhysical = totalScanQty + totalKeepUnits;
 
             document.getElementById('statTotalMaster').innerText = totalMaster.toLocaleString('id-ID');
@@ -3071,7 +3104,7 @@
             document.getElementById('statTotalQtyPhysical').innerText = totalCombinedPhysical.toLocaleString('id-ID');
             document.getElementById('statSubDiffTotal').innerText = `Scan: ${totalScanQty.toLocaleString('id-ID')} | Keep: +${totalKeepUnits.toLocaleString('id-ID')}`;
 
-            const pct = totalActiveMaster > 0 ? Math.min(100, (scannedInMaster / totalActiveMaster * 100)).toFixed(1) : 0;
+            const pct = totalActiveMaster > 0 ? Math.min(100, (coveredInMaster / totalActiveMaster * 100)).toFixed(1) : 0;
             document.getElementById('txtProgressPercent').innerText = `${pct}% Completed`;
             document.getElementById('progressBarFill').style.width = `${pct}%`;
         }
@@ -3170,6 +3203,84 @@
                 rawScanning = cleanedRawScanning;
                 rebuildScanIndexMap();
             }
+
+            // Sertakan SKU yang hanya ada di Keepstock (belum di-scan fisik) agar ikut masuk olahan POS (TALLY / UNTALLY)
+            const processedSkuSet = new Set(newPosData.map(p => p.sku));
+            const ksSkuKeys = Object.keys(keepstockMap);
+            for (let k = 0; k < ksSkuKeys.length; k++) {
+                const sku = cleanSkuValue(ksSkuKeys[k]);
+                if (!sku || processedSkuSet.has(sku) || deletedSkus.has(sku)) continue;
+
+                const ksObj = keepstockMap[sku] || { qty: 0, ctns: ['-'] };
+                let keepQty = Math.max(0, Number(ksObj.qty) || 0);
+                let keepCtns = (ksObj.ctns && ksObj.ctns.length > 0) ? ksObj.ctns.join(', ') : '-';
+
+                const prev = existingMap.get(sku) || {};
+                const isItemDoneSc = doneScSkus.has(sku) || prev.status === "DONE SC" || prev.finalStatus === "DONE SC";
+                const isLockedTally = !isItemDoneSc && lockedTallySkus.has(sku);
+                if (keepQty <= 0 && !isItemDoneSc && !isLockedTally) continue;
+
+                const hasMaster = masterSystem[sku] !== undefined;
+                const prevDescValid = (prev.desc && prev.desc !== "DESKRIPSI TIDAK TERDAFTAR") ? prev.desc : "";
+                const prevSysValid = (prev.sys !== undefined && prev.sys !== null && prev.sys !== "") ? Number(prev.sys) : 0;
+                const master = hasMaster
+                    ? masterSystem[sku]
+                    : { desc: prevDescValid || "DESKRIPSI TIDAK TERDAFTAR", sys: prevSysValid, rackMaster: prev.rackMaster || prev.rack || '-' };
+                let effSys = (isItemDoneSc && !hasMaster)
+                    ? prevSysValid
+                    : (isItemDoneSc && prevSysValid > 0 && Number(master.sys) === 0 ? prevSysValid : (master.sys !== undefined ? Number(master.sys) : prevSysValid));
+
+                const snap = lockedSnapshots[sku] || null;
+                const latestChk = parseCheckStr(prev.check3) || parseCheckStr(prev.check2) || parseCheckStr(prev.check1);
+                let fisikScan = latestChk ? Math.max(0, Number(latestChk.qty) || 0) : 0;
+
+                if (isItemDoneSc && snap) {
+                    if (snap.sys !== undefined && Number(snap.sys) > 0) effSys = Number(snap.sys);
+                    fisikScan = Math.max(0, Number(snap.fisikScan) || 0);
+                    keepQty = Math.max(0, Number(snap.keepQty) || 0);
+                    keepCtns = keepQty > 0 ? (snap.keepCtns || keepCtns) : '-';
+                } else if (isLockedTally) {
+                    if (snap) {
+                        if (snap.sys !== undefined && Number(snap.sys) > 0) effSys = Number(snap.sys);
+                        keepQty = Math.max(0, Number(snap.keepQty) || 0);
+                        keepCtns = keepQty > 0 ? (snap.keepCtns || keepCtns) : '-';
+                        fisikScan = Math.max(0, effSys - keepQty);
+                    } else {
+                        if (keepQty > effSys) { keepQty = 0; keepCtns = '-'; }
+                        fisikScan = Math.max(0, effSys - keepQty);
+                    }
+                }
+
+                const totalFisik = isLockedTally ? effSys : calculateTotalFisik(fisikScan, keepQty);
+                const dif = isLockedTally ? 0 : (totalFisik - effSys);
+                const isTally = isLockedTally || (dif === 0);
+                if (isItemDoneSc) doneScSkus.add(sku);
+                else if (isTally && (effSys > 0 || totalFisik > 0)) lockedTallySkus.add(sku);
+                const preservedStatus = isItemDoneSc ? "DONE SC" : (isTally ? "TALLY" : "UNTALLY");
+
+                const ksPosObj = {
+                    globalIndex: newPosData.length,
+                    rack: master.rackMaster || '-',
+                    rackMaster: master.rackMaster || '-',
+                    rackScan: '-',
+                    sku: sku, desc: master.desc, sys: effSys, initialFisik: fisikScan,
+                    fisikScan: fisikScan, keepQty: keepQty, keepCtns: keepCtns,
+                    fisik: totalFisik, dif: dif,
+                    status: preservedStatus,
+                    finalStatus: preservedStatus,
+                    isLocked: isItemDoneSc || isTally,
+                    isKeepstockOnly: true,
+                    doneScDate: prev.doneScDate || (snap && snap.doneScDate) || (prev.check3 ? (typeof prev.check3 === 'string' ? (parseCheckStr(prev.check3)?.time || '') : (prev.check3.time || '')) : ''),
+                    check1: prev.check1 || null, check2: prev.check2 || null, check3: prev.check3 || null,
+                    scanTime: stripScanMetaTag(prev.scanTime || '')
+                };
+                if ((isItemDoneSc || (isTally && (effSys > 0 || totalFisik > 0))) && !lockedSnapshots[sku]) {
+                    lockSkuSnapshot(sku, ksPosObj, isItemDoneSc ? 'DONE SC' : 'TALLY');
+                }
+                newPosData.push(ksPosObj);
+                processedSkuSet.add(sku);
+            }
+
             posData = newPosData;
         }
 
@@ -3179,9 +3290,10 @@
         function getCombinedPosSourceList() {
             if (posFilterMode !== 'ALL_MASTER') return posData;
             const combined = [...posData];
+            const posSkuSet = new Set(posData.map(p => p && p.sku));
             for (let i = 0; i < masterSkuList.length; i++) {
                 const sku = masterSkuList[i];
-                if (!scanIndexMap.has(sku)) {
+                if (!scanIndexMap.has(sku) && !posSkuSet.has(sku)) {
                     const m = masterSystem[sku];
                     const sys = Number(m.sys) || 0;
                     const ksObj = keepstockMap[sku] || { qty: 0, ctns: ['-'] };
@@ -3376,17 +3488,20 @@
 
                     const isLocked = isTally || isDoneSc;
                     const lockIconHtml = isDoneSc ? '<i class="fa-solid fa-lock text-[9px] text-teal-400 ml-1" title="Terkunci DONE SC"></i>' : '<i class="fa-solid fa-lock text-[9px] text-slate-500 ml-1" title="Terkunci Tally"></i>';
+                    const canEditRack = !isLocked && !isUnscanned;
 
                     htmlBuffer.push(`
                         <tr class="hover:bg-slate-900/60 transition-colors ${rowBgClass}">
                             <td class="p-2 border-r border-slate-800/80 text-center">
-                                <input type="checkbox" data-sku="${item.sku}" onchange="togglePosSkuSelect('${escapeJsAttr(item.sku)}', this.checked)" ${selectedPosSkus.has(item.sku) ? 'checked' : ''} class="pos-row-checkbox rounded bg-slate-900 border-slate-700 text-sky-500 focus:ring-0 cursor-pointer">
+                                ${isUnscanned
+                                    ? `<input type="checkbox" disabled title="Belum pernah di-scan" class="rounded bg-slate-900 border-slate-800 opacity-30 cursor-not-allowed">`
+                                    : `<input type="checkbox" data-sku="${item.sku}" onchange="togglePosSkuSelect('${escapeJsAttr(item.sku)}', this.checked)" ${selectedPosSkus.has(item.sku) ? 'checked' : ''} class="pos-row-checkbox rounded bg-slate-900 border-slate-700 text-sky-500 focus:ring-0 cursor-pointer">`}
                             </td>
                             <td class="p-2 border-r border-slate-800/80 text-center text-slate-500 font-medium">${idx + 1}</td>
                             
-                            <td class="p-2 border-r border-slate-800/80 text-center font-bold text-amber-300 whitespace-nowrap ${isLocked ? 'opacity-80' : 'cursor-pointer hover:bg-slate-800'}" 
-                                ${isLocked ? 'title="Terkunci Permanen"' : `onclick="secureEditData('${escapeJsAttr(item.sku)}', 'rackScan')" title="Klik untuk Edit Rak"`}>
-                                ${item.rack || '-'} ${isLocked ? lockIconHtml : '<i class="fa-solid fa-pencil text-[9px] text-amber-500/50 ml-1 no-print"></i>'}
+                            <td class="p-2 border-r border-slate-800/80 text-center font-bold text-amber-300 whitespace-nowrap ${canEditRack ? 'cursor-pointer hover:bg-slate-800' : 'opacity-80'}" 
+                                ${canEditRack ? `onclick="secureEditData('${escapeJsAttr(item.sku)}', 'rackScan')" title="Klik untuk Edit Rak"` : (isUnscanned ? 'title="Belum di-scan (Rak Master)"' : 'title="Terkunci Permanen"')}>
+                                ${item.rack || '-'} ${isLocked ? lockIconHtml : (isUnscanned ? '' : '<i class="fa-solid fa-pencil text-[9px] text-amber-500/50 ml-1 no-print"></i>')}
                             </td>
                             
                             <td class="p-2 border-r border-slate-800/80 font-mono text-sky-400 font-bold whitespace-nowrap ${isLocked ? 'opacity-80' : 'cursor-pointer hover:bg-slate-800'}" 
@@ -3415,7 +3530,9 @@
                             </td>
                             ${posFilterMode === 'DONE_SC' ? `<td class="p-2 border-r border-slate-800/80 text-center text-teal-300 font-mono text-[11px] font-bold whitespace-nowrap">${getItemDoneScDateStr(item)}</td>` : ''}
                             <td class="p-2 text-center">
-                                <button type="button" onclick="deletePosItem('${escapeJsAttr(item.sku)}', ${item.globalIndex})" class="text-rose-500 hover:text-rose-400 bg-rose-500/10 hover:bg-rose-500/20 p-1.5 rounded-lg transition-all" title="Hapus SKU dari POS & Cloud"><i class="fa-solid fa-trash-can text-[10px]"></i></button>
+                                ${isUnscanned
+                                    ? `<span class="text-slate-600 font-mono text-[10px]" title="Belum pernah di-scan">-</span>`
+                                    : `<button type="button" onclick="deletePosItem('${escapeJsAttr(item.sku)}', ${item.globalIndex})" class="text-rose-500 hover:text-rose-400 bg-rose-500/10 hover:bg-rose-500/20 p-1.5 rounded-lg transition-all" title="Hapus SKU dari POS & Cloud"><i class="fa-solid fa-trash-can text-[10px]"></i></button>`}
                             </td>
                         </tr>
                     `);
@@ -3461,13 +3578,14 @@
                 return;
             }
 
-            let filtered = allUntally;
+            let filtered = allUntally.slice();
             
             if (activeRackFilter) {
                 filtered = [];
                 for (let i = 0; i < allUntally.length; i++) {
                     const it = allUntally[i];
-                    if ((it.rackScan || '').toUpperCase().startsWith(activeRackFilter) || (it.rackMaster || '').toUpperCase().startsWith(activeRackFilter)) {
+                    const scanParts = String(it.rackScan || '').toUpperCase().split('/').map(s => s.trim()).filter(Boolean);
+                    if (scanParts.some(p => p.startsWith(activeRackFilter))) {
                         filtered.push(it);
                     }
                 }
@@ -3480,7 +3598,6 @@
                     if (
                         it.sku.toLowerCase().includes(untallySearchQuery) ||
                         (it.rackScan && it.rackScan.toLowerCase().includes(untallySearchQuery)) ||
-                        (it.rackMaster && it.rackMaster.toLowerCase().includes(untallySearchQuery)) ||
                         (it.desc && it.desc.toLowerCase().includes(untallySearchQuery))
                     ) {
                         searchFiltered.push(it);
@@ -3488,6 +3605,21 @@
                 }
                 filtered = searchFiltered;
             }
+
+            // Urutkan posisi baris UNTALLY berpatokan penuh pada Rak Scanning (natural A-Z, 01-99; kosong/'-' di paling bawah)
+            filtered.sort((a, b) => {
+                const rA = String(a.rackScan || '').trim().toUpperCase();
+                const rB = String(b.rackScan || '').trim().toUpperCase();
+                const emptyA = (!rA || rA === '-');
+                const emptyB = (!rB || rB === '-');
+                if (emptyA && !emptyB) return 1;
+                if (!emptyA && emptyB) return -1;
+                if (!emptyA && !emptyB) {
+                    const cmp = rA.localeCompare(rB, undefined, { numeric: true, sensitivity: 'base' });
+                    if (cmp !== 0) return cmp;
+                }
+                return String(a.sku || '').localeCompare(String(b.sku || ''), undefined, { numeric: true, sensitivity: 'base' });
+            });
 
             const totalFiltered = filtered.length;
             const pageSize = isPrintingUntally ? Math.max(1, totalFiltered) : UNTALLY_PAGE_SIZE;
@@ -3499,10 +3631,15 @@
 
             const rackPrefixes = new Set();
             for (let i = 0; i < allUntally.length; i++) {
-                const rScan = allUntally[i].rackScan || '-';
-                if (rScan !== '-' && rScan.length >= 4) rackPrefixes.add(rScan.substring(0, 4).toUpperCase());
+                const rScan = String(allUntally[i].rackScan || '-').trim().toUpperCase();
+                if (rScan && rScan !== '-') {
+                    rScan.split('/').forEach(seg => {
+                        const s = seg.trim();
+                        if (s && s !== '-' && s.length >= 4) rackPrefixes.add(s.substring(0, 4));
+                    });
+                }
             }
-            const rackPrefixArray = Array.from(rackPrefixes).sort();
+            const rackPrefixArray = Array.from(rackPrefixes).sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
             
             let buttonsHtml = '';
             if (rackPrefixArray.length > 0 && !isPrintingUntally) {
@@ -3511,7 +3648,7 @@
                     return `<button type="button" onclick="setUntallyRackFilter('${escapeJsAttr(prefix)}')" class="bg-amber-500/20 hover:bg-amber-400 hover:text-slate-950 text-amber-300 text-[10px] px-2.5 py-1 rounded-lg border border-amber-500/30 transition-all font-bold">${prefix}</button>`;
                 }).join('');
                 const clearBtn = activeRackFilter ? `<button type="button" onclick="clearUntallyRackFilter()" class="bg-rose-500/20 hover:bg-rose-500 hover:text-white text-rose-300 text-[10px] px-2.5 py-1 rounded-lg border border-rose-500/30 transition-all font-bold ml-2 flex items-center gap-1"><i class="fa-solid fa-xmark"></i> Clear</button>` : '';
-                buttonsHtml = `<div class="flex flex-wrap items-center gap-2 mb-3 no-print"><span class="text-[11px] font-bold text-slate-400"><i class="fa-solid fa-filter"></i> Filter per Rak:</span>${btnList}${clearBtn}</div>`;
+                buttonsHtml = `<div class="flex flex-wrap items-center gap-2 mb-3 no-print"><span class="text-[11px] font-bold text-amber-300"><i class="fa-solid fa-filter"></i> Filter Rak Scanning:</span>${btnList}${clearBtn}</div>`;
             }
 
             const htmlBuffer = [
@@ -3575,7 +3712,7 @@
                         <td class="p-2 border border-slate-800 text-center">${renderCheckCellTable(globalIndex, 1, item.check1, true, item.sku, item.fisikScan)}</td>
                         <td class="p-2 border border-slate-800 text-center">${renderCheckCellTable(globalIndex, 2, item.check2, item.check1 !== null, item.sku, (item.check1 && item.check1.qty !== undefined) ? item.check1.qty : item.fisikScan)}</td>
                         <td class="p-2 border border-slate-800 text-center">${renderCheckCellTable(globalIndex, 3, item.check3, item.check2 !== null, item.sku, (item.check2 && item.check2.qty !== undefined) ? item.check2.qty : ((item.check1 && item.check1.qty !== undefined) ? item.check1.qty : item.fisikScan))}</td>
-                        <td class="p-2 border border-slate-800 text-center whitespace-nowrap">
+                        <td id="done_sc_cell_${item.sku}" class="p-2 border border-slate-800 text-center whitespace-nowrap">
                             ${((item.check3 !== null) || (tempCheckInputs[`chk_3_${item.sku}`] !== undefined && tempCheckInputs[`chk_3_${item.sku}`] !== '')) ? `
                                 <button type="button" onclick="finalizeDoneSc('${escapeJsAttr(item.sku)}')" class="bg-teal-500/20 hover:bg-teal-500 hover:text-slate-950 text-teal-300 border border-teal-500/40 font-bold text-[10px] px-2.5 py-1 rounded-lg flex items-center justify-center gap-1 shadow-sm transition-all uppercase tracking-wider mx-auto" title="DONE SC SKU ${item.sku}">
                                     <i class="fa-solid fa-circle-check text-xs text-teal-400"></i> DONE SC
@@ -3665,22 +3802,43 @@
             `;
         }
 
+        function updateRowDoneScCell(sku, hasAbmValue) {
+            const cell = document.getElementById(`done_sc_cell_${sku}`);
+            if (!cell) return;
+            const posItem = posData.find(p => p && p.sku === sku);
+            const shouldShow = Boolean(hasAbmValue || (posItem && posItem.check3 !== null));
+            if (shouldShow) {
+                cell.innerHTML = `
+                    <button type="button" onclick="finalizeDoneSc('${escapeJsAttr(sku)}')" class="bg-teal-500/20 hover:bg-teal-500 hover:text-slate-950 text-teal-300 border border-teal-500/40 font-bold text-[10px] px-2.5 py-1 rounded-lg flex items-center justify-center gap-1 shadow-sm transition-all uppercase tracking-wider mx-auto" title="DONE SC SKU ${escapeHtml(sku)}">
+                        <i class="fa-solid fa-circle-check text-xs text-teal-400"></i> DONE SC
+                    </button>
+                    <span class="print-only hidden text-[9px] font-bold text-center">DONE SC</span>
+                `;
+            } else {
+                cell.innerHTML = `<span class="text-slate-600 font-mono text-[10px]">-</span>`;
+            }
+        }
+
         function onCheckInputChanged(sku, checkNum, val, prevQty) {
             const inputId = `chk_${checkNum}_${sku}`;
             tempCheckInputs[inputId] = val;
             saveTempCheckInputs();
             const btn = document.getElementById(`btn_chk_${checkNum}_${sku}`);
             const inputEl = document.getElementById(inputId);
-            if (!btn || !inputEl) return;
-            
-            if (val !== '' && parseInt(val) === prevQty) {
-                btn.className = "h-8 w-8 bg-emerald-500 text-slate-950 font-bold border border-emerald-400 rounded-lg flex items-center justify-center transition-all active:scale-90 shadow-sm shrink-0";
-                inputEl.classList.remove('border-slate-700');
-                inputEl.classList.add('border-emerald-500/80');
-            } else {
-                btn.className = "h-8 w-8 bg-emerald-500/20 hover:bg-emerald-500 hover:text-slate-950 text-emerald-400 border border-emerald-500/40 rounded-lg flex items-center justify-center transition-all active:scale-90 shadow-sm shrink-0";
-                inputEl.classList.remove('border-emerald-500/80');
-                inputEl.classList.add('border-slate-700');
+            if (btn && inputEl) {
+                if (val !== '' && parseInt(val) === prevQty) {
+                    btn.className = "h-8 w-8 bg-emerald-500 text-slate-950 font-bold border border-emerald-400 rounded-lg flex items-center justify-center transition-all active:scale-90 shadow-sm shrink-0";
+                    inputEl.classList.remove('border-slate-700');
+                    inputEl.classList.add('border-emerald-500/80');
+                } else {
+                    btn.className = "h-8 w-8 bg-emerald-500/20 hover:bg-emerald-500 hover:text-slate-950 text-emerald-400 border border-emerald-500/40 rounded-lg flex items-center justify-center transition-all active:scale-90 shadow-sm shrink-0";
+                    inputEl.classList.remove('border-emerald-500/80');
+                    inputEl.classList.add('border-slate-700');
+                }
+            }
+            if (checkNum === 3) {
+                const parsed = parseInt(String(val).trim(), 10);
+                updateRowDoneScCell(sku, String(val).trim() !== '' && !isNaN(parsed) && parsed >= 0);
             }
         }
 
@@ -3706,6 +3864,10 @@
             
             if (btn) {
                 btn.className = "h-8 w-8 bg-emerald-500 text-slate-950 font-bold border border-emerald-400 rounded-lg flex items-center justify-center transition-all active:scale-90 shadow-md shrink-0";
+            }
+
+            if (checkNum === 3) {
+                updateRowDoneScCell(sku, true);
             }
 
             const checkLabel = checkNum === 3 ? 'ABM CHECK' : (checkNum === 2 ? 'Verify MP' : 'Check 1');
@@ -3763,7 +3925,7 @@
 
             for (let i = 0; i < posData.length; i++) {
                 const item = posData[i];
-                if (item.status === 'DONE SC') continue; // lewati yang sudah DONE SC
+                if (item.status !== 'UNTALLY') continue; // hanya proses item UNTALLY (lewati TALLY & DONE SC)
 
                 const inputId = `chk_3_${item.sku}`;
                 const domInput = document.getElementById(inputId);
@@ -3848,6 +4010,9 @@
                     targetScan.inputScanQty = finalQty;
                     targetScan.isPureScan = true;
                     targetScan.isLocked = true;
+                } else if (finalQty > 0) {
+                    rawScanning.push({ rack: item.rackMaster || item.rack || '-', sku: sku, qty: finalQty, inputScanQty: finalQty, isPureScan: true, isLocked: true, scanTime: nowFormatted });
+                    rebuildScanIndexMap();
                 }
 
                 doneScSkus.add(sku);
@@ -3858,6 +4023,7 @@
             lastLocalEditAt = Date.now();
             saveTempCheckInputs();
             saveDoneScSkus();
+            saveLockedSnapshots();
             saveToLocalStorage(false, false, true);
             uploadAllDataToCloud();
 
@@ -3934,6 +4100,9 @@
                 targetScan.inputScanQty = finalQty;
                 targetScan.isPureScan = true;
                 targetScan.isLocked = true;
+            } else if (finalQty > 0) {
+                rawScanning.push({ rack: item.rackMaster || item.rack || '-', sku: sku, qty: finalQty, inputScanQty: finalQty, isPureScan: true, isLocked: true, scanTime: nowFormatted });
+                rebuildScanIndexMap();
             }
 
             recordActivity('DONE_SC_LOCK', item.sku, `LOCKED DONE SC SKU ${item.sku}: Fisik Scan ${finalQty} + KS ${item.keepQty} = ${item.fisik} (Selisih: ${item.dif})`, inspector);
@@ -3982,12 +4151,26 @@
             item.fisik = calculateTotalFisik(item.fisikScan, item.keepQty);
             item.dif = item.fisik - item.sys;
             if (item.status !== "DONE SC") {
-                item.status = (item.dif === 0) ? "TALLY" : "UNTALLY";
+                const isNowTally = (item.dif === 0);
+                item.status = isNowTally ? "TALLY" : "UNTALLY";
                 item.finalStatus = item.status;
+                item.isLocked = isNowTally;
+                const cleanSku = cleanSkuValue(item.sku);
+                if (isNowTally && cleanSku && (Number(item.sys) > 0 || Number(item.fisik) > 0)) {
+                    lockedTallySkus.add(cleanSku);
+                    lockSkuSnapshot(cleanSku, item, 'TALLY');
+                    saveLockedTallySkus();
+                    saveLockedSnapshots();
+                } else if (!isNowTally && cleanSku) {
+                    unlockSkuLocks(cleanSku, false);
+                }
             }
             if (scanIndexMap.has(item.sku)) {
                 const targetScan = rawScanning[scanIndexMap.get(item.sku)];
                 targetScan.qty = newScanQty; targetScan.inputScanQty = newScanQty; targetScan.isPureScan = true; targetScan.manualEdited = true; targetScan.scannedAfterCheck = false;
+            } else if (newScanQty > 0) {
+                rawScanning.push({ rack: item.rackMaster || item.rack || '-', sku: item.sku, qty: newScanQty, inputScanQty: newScanQty, isPureScan: true, manualEdited: true, scannedAfterCheck: false, scanTime: getCurrentFormattedDate() });
+                rebuildScanIndexMap();
             }
         }
 
@@ -3996,26 +4179,32 @@
             if (!inspector) { showToast("Pilih Petugas Verifikasi terlebih dahulu!", "warning"); return; }
 
             let processedCount = 0;
+            let skippedLockedCount = 0;
             const inputKeys = Object.keys(tempCheckInputs);
+            const lockedSet = getLockedSkus();
 
             for (let k = 0; k < inputKeys.length; k++) {
                 const key = inputKeys[k];
                 const rawVal = tempCheckInputs[key];
                 if (!rawVal || rawVal.trim() === '') continue;
                 
-                const val = parseInt(rawVal);
+                const val = parseInt(rawVal, 10);
                 if (isNaN(val) || val < 0) continue;
 
                 // Ekstrak data dari struktur ID baru: chk_{checkNum}_{sku}
                 const parts = key.split('_');
-                const checkNum = parseInt(parts[1]);
+                const checkNum = parseInt(parts[1], 10);
                 
                 // Ambil sisa teks sebagai SKU (berjaga-jaga jika SKU sendiri mengandung garis bawah)
-                const sku = key.substring(key.indexOf('_', key.indexOf('_') + 1) + 1);
+                const sku = cleanSkuValue(key.substring(key.indexOf('_', key.indexOf('_') + 1) + 1));
 
                 // Cari langsung item berdasarkan SKU yang absolut, bukan nomor urut array
-                const item = posData.find(p => p.sku === sku);
-                if (!item) continue;
+                const item = posData.find(p => p && cleanSkuValue(p.sku) === sku);
+                if (!item || item.status !== 'UNTALLY' || doneScSkus.has(sku) || lockedSet.has(sku)) {
+                    delete tempCheckInputs[key];
+                    if (item) skippedLockedCount++;
+                    continue;
+                }
 
                 const checkRecord = { qty: val, inspector, time: getCurrentFormattedDate() };
                 item[`check${checkNum}`] = checkRecord;
@@ -4032,7 +4221,12 @@
                 saveTempCheckInputs();
                 renderActiveTabUI();
                 saveToLocalStorage(true, false);
-                showToast(`Berhasil menyimpan ${processedCount} data verifikasi.`, 'success');
+                const skipNote = skippedLockedCount > 0 ? ` (${skippedLockedCount} SKU dilewati karena sudah TALLY/DONE SC)` : '';
+                showToast(`Berhasil menyimpan ${processedCount} data verifikasi.${skipNote}`, 'success');
+            } else if (skippedLockedCount > 0) {
+                saveTempCheckInputs();
+                renderActiveTabUI();
+                showToast(`${skippedLockedCount} SKU dilewati dan dibersihkan karena sudah berstatus TALLY/DONE SC (terkunci).`, 'warning');
             } else {
                 showToast("Tidak ada Qty verifikasi yang valid untuk disimpan.", "info");
             }
@@ -4135,181 +4329,6 @@
                 if (!silent) showToast(`Berhasil memulihkan ${recoveredCount} data Check Untally dari riwayat Log!`, 'success');
             }
             return recoveredCount;
-        }
-
-        async function recoverAndLockTallyDoneScNow() {
-            showToast("Menarik data bersih dari Spreadsheet & mengunci semua TALLY / DONE SC...", "info");
-            // Tarik ulang data bersih dari Spreadsheet terlebih dahulu agar cache Keepstock lokal lama dibersihkan
-            restoreFromCloud(true);
-            await new Promise(resolve => {
-                const start = Date.now();
-                const checkDone = () => {
-                    if (!isSyncing || Date.now() - start > 6000) resolve();
-                    else setTimeout(checkDone, 180);
-                };
-                setTimeout(checkDone, 350);
-            });
-            lastLocalEditAt = Date.now();
-
-            // 1. Pulihkan dulu data Check / DONE SC dari Log Aktivitas jika ada yang tertinggal
-            recoverMissingChecksFromLogs(true);
-
-            // 2. Deteksi SKU yang pernah TALLY dari Log Verifikasi (Selisih: 0)
-            const logTallySkus = new Map();
-            const logDoneScSkus = new Set();
-            for (let i = 0; i < activityLogs.length; i++) {
-                const lg = activityLogs[i];
-                if (!lg || !lg.details) continue;
-                const act = String(lg.action || '').toUpperCase();
-                const targetSku = cleanSkuValue(lg.target);
-                if (act === 'DONE_SC_LOCK' && targetSku && targetSku !== '-') {
-                    logDoneScSkus.add(targetSku);
-                } else if (act === 'VERIFIKASI_UNTALLY' && targetSku && targetSku !== '-') {
-                    const mZero = String(lg.details).match(/Fisik Scan\s+(\d+)\s*\+\s*KS\s+(\d+)\s*=\s*(\d+)\s*\(Selisih:\s*0\)/i);
-                    if (mZero && !logTallySkus.has(targetSku)) {
-                        logTallySkus.set(targetSku, {
-                            fisikScan: parseInt(mZero[1], 10) || 0,
-                            keepQty: parseInt(mZero[2], 10) || 0
-                        });
-                    }
-                }
-            }
-
-            let recoveredTallyCount = 0;
-            let recoveredDoneScCount = 0;
-            let alreadyLockedCount = 0;
-            let keepstockCleaned = false;
-
-            for (let i = 0; i < posData.length; i++) {
-                const item = posData[i];
-                if (!item || !item.sku) continue;
-                const sku = cleanSkuValue(item.sku);
-                const sysVal = Number(item.sys) || 0;
-                const scanVal = Math.max(0, Number(item.fisikScan) || 0);
-                const keepVal = Math.max(0, Number(item.keepQty) || 0);
-
-                // A. DONE SC
-                if (doneScSkus.has(sku) || item.status === 'DONE SC' || item.finalStatus === 'DONE SC' || item.doneScDate || logDoneScSkus.has(sku)) {
-                    const wasNotDone = (item.status !== 'DONE SC');
-                    doneScSkus.add(sku);
-                    item.status = 'DONE SC';
-                    item.finalStatus = 'DONE SC';
-                    item.isLocked = true;
-                    if (!lockedSnapshots[sku]) lockSkuSnapshot(sku, item, 'DONE SC');
-                    if (wasNotDone) recoveredDoneScCount++;
-                    else alreadyLockedCount++;
-                    continue;
-                }
-
-                // B. Sudah TALLY saat ini -> Kunci permanen
-                if (item.status === 'TALLY' || item.finalStatus === 'TALLY' || (item.dif === 0 && (sysVal > 0 || scanVal > 0))) {
-                    lockedTallySkus.add(sku);
-                    item.status = 'TALLY';
-                    item.finalStatus = 'TALLY';
-                    item.isLocked = true;
-                    lockSkuSnapshot(sku, item, 'TALLY');
-                    alreadyLockedCount++;
-                    continue;
-                }
-
-                // C. UNTALLY akibat ketambahan Keepstock padahal sebelumnya sudah TALLY:
-                //    C1: Input Scan murni sudah persis sama dengan Sys (scanVal === sysVal && keepVal > 0)
-                //    C2: Tag scanTime [SCAN:X|KS:Y] sebelumnya berjumlah sama dengan Sys
-                //    C3: Log verifikasi mencatat Selisih: 0
-                let restoredKeepQty = null;
-                let restoredScanQty = null;
-
-                if (sysVal > 0 && keepVal > 0 && scanVal === sysVal) {
-                    restoredKeepQty = 0;
-                    restoredScanQty = sysVal;
-                } else {
-                    const meta = extractScanMetaTag(item.scanTime);
-                    if (meta && sysVal > 0 && (meta.scanQty + meta.keepQty === sysVal)) {
-                        restoredKeepQty = meta.keepQty;
-                        restoredScanQty = meta.scanQty;
-                    } else if (logTallySkus.has(sku) && sysVal > 0) {
-                        const lt = logTallySkus.get(sku);
-                        if (lt.fisikScan + lt.keepQty === sysVal) {
-                            restoredKeepQty = lt.keepQty;
-                            restoredScanQty = lt.fisikScan;
-                        }
-                    }
-                }
-
-                if (restoredKeepQty !== null && restoredScanQty !== null) {
-                    item.fisikScan = restoredScanQty;
-                    item.keepQty = restoredKeepQty;
-                    item.keepCtns = restoredKeepQty > 0 ? item.keepCtns : '-';
-                    item.fisik = sysVal;
-                    item.dif = 0;
-                    item.status = 'TALLY';
-                    item.finalStatus = 'TALLY';
-                    item.isLocked = true;
-
-                    if (restoredKeepQty === 0) {
-                        if (keepstockMap[sku]) { delete keepstockMap[sku]; keepstockCleaned = true; }
-                    } else {
-                        const existingCtns = (keepstockMap[sku] && keepstockMap[sku].ctns) ? normalizeCtnList(keepstockMap[sku].ctns) : ['-'];
-                        keepstockMap[sku] = { qty: restoredKeepQty, ctns: existingCtns };
-                        keepstockCleaned = true;
-                    }
-
-                    if (scanIndexMap.has(sku)) {
-                        const rItem = rawScanning[scanIndexMap.get(sku)];
-                        rItem.qty = restoredScanQty;
-                        rItem.inputScanQty = restoredScanQty;
-                        rItem.isPureScan = true;
-                    }
-
-                    lockedTallySkus.add(sku);
-                    lockSkuSnapshot(sku, item, 'TALLY');
-                    recoveredTallyCount++;
-                }
-            }
-
-            if (keepstockCleaned) {
-                keepstockRowsList = [];
-                Object.keys(keepstockMap).forEach(sku => {
-                    const cleanCtns = normalizeCtnList(keepstockMap[sku].ctns);
-                    keepstockMap[sku].ctns = cleanCtns;
-                    keepstockRowsList.push({
-                        ctn: cleanCtns.join(', '),
-                        sku: sku,
-                        qty: Number(keepstockMap[sku].qty) || 0,
-                        desc: (masterSystem[sku] && masterSystem[sku].desc) || 'DESKRIPSI TIDAK TERDAFTAR'
-                    });
-                });
-            }
-
-            saveDoneScSkus();
-            saveLockedTallySkus();
-            saveLockedSnapshots();
-            processToPOS();
-            renderActiveTabUI();
-
-            await saveToLocalStorage(false, false, true);
-            if (keepstockCleaned) {
-                await postMasterKeepstockToBothRoundsAsync({
-                    action: "saveKeepstockData",
-                    storeCode: currentStore,
-                    keepstockRows: keepstockRowsList,
-                    updatedAt: new Date().toISOString()
-                });
-            }
-            await uploadAllDataToCloud();
-
-            const remainingUntally = posData.filter(p => p.status === 'UNTALLY').length;
-            const totalLockedAll = lockedTallySkus.size + doneScSkus.size;
-            recordActivity(
-                'LOCK_TALLY_SC',
-                `${totalLockedAll} SKU`,
-                `Pulihkan & Lock: +${recoveredTallyCount} TALLY, +${recoveredDoneScCount} DONE SC dipulihkan (Total terkunci: ${totalLockedAll} SKU, Sisa Untally: ${remainingUntally})`,
-                'ADMIN'
-            );
-            showToast(
-                `Selesai! Dipulihkan: ${recoveredTallyCount.toLocaleString('id-ID')} TALLY & ${recoveredDoneScCount.toLocaleString('id-ID')} DONE SC. Total terkunci permanen: ${totalLockedAll.toLocaleString('id-ID')} SKU (Sisa Untally: ${remainingUntally.toLocaleString('id-ID')}).`,
-                'success'
-            );
         }
 
         async function recoverMissingChecksNow() {
@@ -4494,11 +4513,12 @@
                     const keep = keepstockMap[sku] || { qty: 0 };
                     const sysQty = Number(item.sys) || 0;
                     const keepQty = Number(keep.qty) || 0;
-                    if (sysQty === 0 && keepQty === 0) continue; // Abaikan Sys 0, Input 0, Keepstock 0
+                    if (keepQty > 0) continue; // SKU yang sudah ada di Keepstock tidak masuk daftar Belum Scan
+                    if (sysQty === 0) continue; // Abaikan Sys 0, Input 0, Keepstock 0
                     rows.push({ "No": no++, "SKU": sku, "Rak Master": item.rackMaster || '-', "Deskripsi Barang": item.desc || 'DESKRIPSI TIDAK TERDAFTAR', "Stok System": sysQty, "Keepstock": keepQty });
                 }
             }
-            if (rows.length === 0) { showToast("Seluruh SKU Master sudah dipindai (0 Belum Scan)!", "success"); return; }
+            if (rows.length === 0) { showToast("Seluruh SKU Master berstok sudah dipindai / ada di Keepstock (0 Belum Scan)!", "success"); return; }
             recordActivity('EXPORT_EXCEL', `BELUM_SCAN_${currentStore}`, `Download SKU belum scan (${rows.length} SKU)`, 'PETUGAS');
             const ws = XLSX.utils.json_to_sheet(rows);
             const wb = XLSX.utils.book_new();
@@ -5157,7 +5177,7 @@
         function updateAsyncProgress(current, total, detailsText = '') { const pct = Math.min(100, Math.round((current / Math.max(1, total)) * 100)); const bar = document.getElementById('asyncProgressBar'); const pctText = document.getElementById('asyncProcessPct'); const detText = document.getElementById('asyncProcessDetails'); if (bar) bar.style.width = `${pct}%`; if (pctText) pctText.innerText = `${pct}%`; if (detText) detText.innerText = detailsText || `${current.toLocaleString('id-ID')} / ${total.toLocaleString('id-ID')} baris`; }
         function hideAsyncProgress() { const modal = document.getElementById('asyncProcessingModal'); if (modal) modal.classList.add('hidden'); }
         function setMasterImportMode(mode) { masterImportMode = mode; const btnReplace = document.getElementById('btnModeReplace'); const btnMerge = document.getElementById('btnModeMerge'); if (mode === 'replace') { btnReplace.className = "px-2.5 py-1 rounded-lg font-bold bg-sky-500 text-slate-950 transition-all"; btnMerge.className = "px-2.5 py-1 rounded-lg font-bold text-slate-400 hover:text-white transition-all"; } else { btnMerge.className = "px-2.5 py-1 rounded-lg font-bold bg-sky-500 text-slate-950 transition-all"; btnReplace.className = "px-2.5 py-1 rounded-lg font-bold text-slate-400 hover:text-white transition-all"; } }
-        function clearMasterDataPrompt() { if (masterSkuList.length === 0) { showToast("Data Master sudah kosong.", "info"); return; } requestAdminAction(`Reset Data Master ${currentStore}`, `Masukkan password admin untuk mengosongkan ${masterSkuList.length.toLocaleString('id-ID')} SKU Master lokal:`, async () => { recordActivity('RESET_MASTER', 'SEMUA_MASTER', `Reset ${masterSkuList.length} SKU Master lokal cabang ${currentStore}`, 'ADMIN'); masterSystem = {}; rebuildMasterCache(); await localforage.setItem(getStorageKey('masterSystem'), masterSystem); processToPOS(); document.getElementById('masterStatusContainer').classList.add('hidden'); renderActiveTabUI(); postMasterKeepstockToBothRoundsAsync({ action: "clearMasterData", storeCode: currentStore }); showToast(`Data Master lokal cabang ${currentStore} telah direset.`, 'warning'); }); }
+        function clearMasterDataPrompt() { if (masterSkuList.length === 0) { showToast("Data Master sudah kosong.", "info"); return; } requestAdminAction(`Reset Data Master ${currentStore}`, `Masukkan password admin untuk mengosongkan ${masterSkuList.length.toLocaleString('id-ID')} SKU Master lokal:`, async () => { lastLocalEditAt = Date.now(); lastMasterUploadFinishedAt = Date.now(); recordActivity('RESET_MASTER', 'SEMUA_MASTER', `Reset ${masterSkuList.length} SKU Master lokal cabang ${currentStore}`, 'ADMIN'); masterSystem = {}; rebuildMasterCache(); await localforage.setItem(getStorageKey('masterSystem'), masterSystem); processToPOS(); document.getElementById('masterStatusContainer').classList.add('hidden'); renderActiveTabUI(); postMasterKeepstockToBothRoundsAsync({ action: "clearMasterData", storeCode: currentStore }); showToast(`Data Master lokal cabang ${currentStore} telah direset.`, 'warning'); }); }
         function autoProcessPaste(e) { setTimeout(() => processMasterPaste(), 120); }
         async function processMasterPaste() { const inputEl = document.getElementById('pasteMasterInput'); if (!inputEl) return; const rawText = inputEl.value; if (!rawText || !rawText.trim()) { showToast("Tempelkan data Tarikan POS terlebih dahulu.", "warning"); return; } const lines = rawText.split(/\r?\n/); const { addedCount, updatedCount, rawValidRows } = await parseAndApplyMasterRowsChunked(lines); if (rawValidRows === 0) { showToast("Tidak ditemukan baris SKU yang valid.", "error"); return; } inputEl.value = ''; await finalizeMasterImport(addedCount, updatedCount, rawValidRows); }
         function triggerMasterFileInput() { const el = document.getElementById('hiddenMasterFileInput'); if (el) { el.value = ''; el.click(); } }
@@ -5315,7 +5335,37 @@
                 if (txt) txt.innerHTML = `TARIK KEEPSTOCK <span id="lblBtnKsStore">${escapeHtml(currentStore)}</span>`;
             }
         }
-        function clearKeepstockPrompt() { const count = Object.keys(keepstockMap).length; if (count === 0) { showToast("Data Keepstock sudah kosong.", "info"); return; } requestAdminAction(`Reset Keepstock ${currentStore}`, `Yakin ingin mengosongkan seluruh data Keepstock (${count} SKU) di cabang ${currentStore}?`, async () => { keepstockMap = {}; keepstockRowsList = []; recordActivity('KEEPSTOCK_UPDATE', 'RESET_KS', `Reset Keepstock cabang ${currentStore}`, 'ADMIN'); processToPOS(); renderActiveTabUI(); await saveToLocalStorage(true, false); postMasterKeepstockToBothRoundsAsync({ action: "clearKeepstockData", storeCode: currentStore }); showToast(`Data Keepstock cabang ${currentStore} telah dikosongkan.`, 'info'); }); }
+        function clearKeepstockPrompt() {
+            const count = Object.keys(keepstockMap).length;
+            if (count === 0) { showToast("Data Keepstock sudah kosong.", "info"); return; }
+            requestAdminAction(`Reset Keepstock ${currentStore}`, `Yakin ingin mengosongkan data Keepstock (${count} SKU) di cabang ${currentStore}? (SKU yang sudah TALLY / DONE SC tetap terlindungi)`, async () => {
+                lastLocalEditAt = Date.now();
+                const lockedSet = getLockedSkus();
+                const preservedMap = {};
+                const preservedRows = [];
+                lockedSet.forEach(lSku => {
+                    if (keepstockMap[lSku] && Number(keepstockMap[lSku].qty) > 0) {
+                        const cleanCtns = normalizeCtnList(keepstockMap[lSku].ctns);
+                        preservedMap[lSku] = { qty: Number(keepstockMap[lSku].qty) || 0, ctns: cleanCtns };
+                        preservedRows.push({ ctn: cleanCtns.join(', '), sku: lSku, qty: preservedMap[lSku].qty, desc: (masterSystem[lSku] && masterSystem[lSku].desc) || 'DESKRIPSI TIDAK TERDAFTAR' });
+                    }
+                });
+                const keptCount = Object.keys(preservedMap).length;
+                keepstockMap = preservedMap;
+                keepstockRowsList = preservedRows;
+                manualEditedKeepstock.clear();
+                recordActivity('KEEPSTOCK_UPDATE', 'RESET_KS', `Reset Keepstock cabang ${currentStore}${keptCount > 0 ? ` (${keptCount} SKU TALLY/DONE SC dipertahankan)` : ''}`, 'ADMIN');
+                processToPOS();
+                renderActiveTabUI();
+                await saveToLocalStorage(true, false);
+                if (preservedRows.length > 0) {
+                    postMasterKeepstockToBothRoundsAsync({ action: "saveKeepstockData", storeCode: currentStore, keepstockRows: preservedRows, updatedAt: new Date().toISOString() });
+                } else {
+                    postMasterKeepstockToBothRoundsAsync({ action: "clearKeepstockData", storeCode: currentStore });
+                }
+                showToast(keptCount > 0 ? `Keepstock cabang ${currentStore} direset (${keptCount} SKU TALLY/DONE SC tetap terlindungi).` : `Data Keepstock cabang ${currentStore} telah dikosongkan.`, 'info');
+            });
+        }
         
         function lookupSkuSystemInfo() { const inputEl = document.getElementById('inputSKU'); if (!inputEl) return; const skuInput = inputEl.value.trim(); const previewBox = document.getElementById('skuPreviewBox'); const previewName = document.getElementById('previewSkuName'); const previewBadge = document.getElementById('previewSkuBadge'); const displaySys = document.getElementById('displaySysQty'); if (!skuInput) { previewBox.classList.add('hidden'); displaySys.innerText = '0'; return; } const item = masterSystem[skuInput]; if (item) { previewBox.classList.remove('hidden'); previewName.innerText = item.desc; const ks = keepstockMap[skuInput]; const ksText = ks ? ` | KS: ${ks.qty}` : ''; previewBadge.innerText = `Terdaftar (Rak: ${item.rackMaster || '-'}${ksText})`; previewBadge.className = 'text-[9px] bg-emerald-500/20 text-emerald-400 px-1.5 py-0.5 rounded font-bold border border-emerald-500/30 shrink-0'; displaySys.innerText = item.sys !== undefined ? item.sys : 0; } else { previewBox.classList.remove('hidden'); previewName.innerText = 'DESKRIPSI TIDAK TERDAFTAR (LUAR MASTER)'; previewBadge.innerText = 'Luar Master'; previewBadge.className = 'text-[9px] bg-rose-500/20 text-rose-400 px-1.5 py-0.5 rounded font-bold border border-rose-500/30 shrink-0'; displaySys.innerText = '0'; } }
         function addScanEntry(e) { e.preventDefault(); const rack = document.getElementById('inputRack').value.trim().toUpperCase(); const sku = document.getElementById('inputSKU').value.trim();
@@ -5332,36 +5382,52 @@
                 requestAdminAction('Hapus Baris Scan', `Hapus baris scan SKU ${targetSku} (Fisik: ${targetRecord.qty}, Rak: ${targetRecord.rack})?`, async () => {
                     lastLocalEditAt = Date.now();
                     recordActivity('HAPUS_SCAN', targetSku, `Hapus baris scan SKU ${targetSku} (Fisik: ${targetRecord.qty}, Rak: ${targetRecord.rack})`, 'ADMIN');
+                    const removedQty = Math.max(0, Number(targetRecord.qty) || 0);
                     rawScanRecords.splice(index, 1);
-                    const map = new Map();
+
+                    // Hitung ulang sisa baris rinci khusus untuk targetSku tanpa menyentuh SKU lain di rawScanning
+                    let remRecCount = 0;
+                    let remRecQty = 0;
+                    let remRecRack = '';
                     for (let i = 0; i < rawScanRecords.length; i++) {
                         const r = rawScanRecords[i];
-                        const rSku = String(r.sku || '').trim();
-                        if (!rSku) continue;
-                        if (map.has(rSku)) {
-                            const exist = map.get(rSku);
-                            exist.qty += (Number(r.qty) || 0);
-                            exist.inputScanQty = exist.qty;
-                            exist.rack = mergeRackStrings(exist.rack, r.rack);
-                        } else {
-                            const q = Number(r.qty) || 0;
-                            map.set(rSku, {
-                                ...r,
-                                sku: rSku,
-                                qty: q,
-                                inputScanQty: q,
-                                isPureScan: true,
-                                manualEdited: rSku === targetSku ? true : !!r.manualEdited,
-                                editedAt: rSku === targetSku ? lastLocalEditAt : r.editedAt
-                            });
+                        if (String(r && r.sku || '').trim() === targetSku) {
+                            remRecCount++;
+                            remRecQty += Math.max(0, Number(r.qty) || 0);
+                            remRecRack = mergeRackStrings(remRecRack, r.rack);
                         }
                     }
-                    rawScanning = Array.from(map.values());
-                    const stillHasTargetSku = map.has(targetSku);
+
+                    rebuildScanIndexMap();
+                    let stillHasTargetSku = false;
+                    if (targetSku && scanIndexMap.has(targetSku)) {
+                        const sIdx = scanIndexMap.get(targetSku);
+                        const curItem = rawScanning[sIdx];
+                        const curQty = Math.max(0, Number(curItem.inputScanQty !== undefined ? curItem.inputScanQty : curItem.qty) || 0);
+                        const nextQty = Math.max(0, curQty - removedQty);
+                        if (nextQty > 0) {
+                            curItem.qty = nextQty;
+                            curItem.inputScanQty = nextQty;
+                            curItem.isPureScan = true;
+                            curItem.manualEdited = true;
+                            curItem.editedAt = lastLocalEditAt;
+                            if (remRecCount > 0 && nextQty === remRecQty && remRecRack) {
+                                curItem.rack = remRecRack;
+                            }
+                            stillHasTargetSku = true;
+                        } else {
+                            rawScanning.splice(sIdx, 1);
+                            stillHasTargetSku = false;
+                        }
+                    }
+
                     if (!stillHasTargetSku && targetSku) {
                         deletedSkus.add(targetSku);
                         saveDeletedSkus();
+                        unlockSkuLocks(targetSku, true);
                         posData = posData.filter(p => String(p.sku || '').trim() !== targetSku);
+                    } else if (stillHasTargetSku && targetSku) {
+                        unlockSkuLocks(targetSku, false);
                     }
                     rebuildScanRecordsMap();
                     rebuildScanIndexMap();
@@ -5389,6 +5455,7 @@
                     if (removedSku) {
                         deletedSkus.add(removedSku);
                         saveDeletedSkus();
+                        unlockSkuLocks(removedSku, true);
                     }
                     rawScanning.splice(index, 1);
                     rawScanRecords = rawScanRecords.filter(r => String(r.sku || '').trim() !== removedSku);
