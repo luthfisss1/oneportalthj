@@ -838,6 +838,9 @@
                         <button id="btnDownloadVerifyABM" onclick="downloadVerifyABMToExcel()" disabled class="bg-slate-800 text-slate-500 text-xs px-3 py-1.5 rounded-xl border border-slate-700/80 font-bold transition-all">
                             <i class="fa-solid fa-download"></i> ABM
                         </button>
+                        <button type="button" onclick="recoverAndLockTallyDoneScNow()" class="bg-emerald-500/20 hover:bg-emerald-500 hover:text-slate-950 text-emerald-300 text-xs px-3 py-1.5 rounded-xl border border-emerald-500/40 font-bold transition-all flex items-center gap-1.5" title="Pulihkan SKU yang sudah TALLY / DONE SC dan kunci permanen agar tidak berubah oleh Keepstock/Master">
+                            <i class="fa-solid fa-lock"></i> Pulihkan &amp; Lock Tally/SC
+                        </button>
                         <button type="button" onclick="recoverMissingChecksNow()" class="bg-indigo-500/20 hover:bg-indigo-500 hover:text-slate-950 text-indigo-300 text-xs px-3 py-1.5 rounded-xl border border-indigo-500/40 font-bold transition-all flex items-center gap-1.5" title="Pulihkan data Check 1 / Verify MP / ABM CHECK dari Cloud & Log Aktivitas">
                             <i class="fa-solid fa-clock-rotate-left"></i> Pulihkan Check
                         </button>
@@ -1057,6 +1060,7 @@
             posData = [];
             doneScSkus = new Set();
             lockedTallySkus = new Set();
+            lockedSnapshots = {};
             importedScanFiles = [];
             tempCheckInputs = {};
             selectedPosSkus.clear();
@@ -1071,6 +1075,7 @@
                         localforage.setItem(getStorageKey('posData'), []),
                         localforage.setItem(getStorageKey('doneScSkus'), []),
                         localforage.setItem(getStorageKey('lockedTallySkus'), []),
+                        localforage.setItem(getStorageKey('lockedSnapshots'), {}),
                         localforage.setItem(getStorageKey('importedScanFiles'), [])
                     ]);
                 } catch (e) {}
@@ -1090,6 +1095,7 @@
         let deletedSkus = new Set();
         let doneScSkus = new Set();
         let lockedTallySkus = new Set();
+        let lockedSnapshots = {};
         let importedScanFiles = [];
 
         function saveImportedScanFiles() {
@@ -1189,6 +1195,36 @@
         function saveLockedTallySkus() {
             if (!currentStore) return;
             try { localforage.setItem(getStorageKey('lockedTallySkus'), Array.from(lockedTallySkus)); } catch (e) {}
+        }
+
+        function saveLockedSnapshots() {
+            if (!currentStore) return;
+            try { localforage.setItem(getStorageKey('lockedSnapshots'), lockedSnapshots); } catch (e) {}
+        }
+
+        function lockSkuSnapshot(sku, itemObj, forcedStatus = null) {
+            const clean = cleanSkuValue(sku);
+            if (!clean || !itemObj) return;
+            const st = forcedStatus || (doneScSkus.has(clean) || itemObj.status === 'DONE SC' || itemObj.finalStatus === 'DONE SC' ? 'DONE SC' : 'TALLY');
+            const sysVal = Number(itemObj.sys) || 0;
+            const keepVal = Math.max(0, Number(itemObj.keepQty) || 0);
+            const scanVal = (st === 'TALLY')
+                ? Math.max(0, Number(itemObj.fisikScan !== undefined ? itemObj.fisikScan : (sysVal - keepVal)) || 0)
+                : Math.max(0, Number(itemObj.fisikScan !== undefined ? itemObj.fisikScan : itemObj.fisik) || 0);
+            const totalFisik = st === 'TALLY' ? sysVal : calculateTotalFisik(scanVal, keepVal);
+            const difVal = st === 'TALLY' ? 0 : (totalFisik - sysVal);
+            const keepCtnsVal = itemObj.keepCtns || (keepstockMap[clean] && keepstockMap[clean].ctns ? normalizeCtnList(keepstockMap[clean].ctns).join(', ') : '-');
+            lockedSnapshots[clean] = {
+                status: st,
+                sys: sysVal,
+                fisikScan: st === 'TALLY' ? Math.max(0, sysVal - keepVal) : scanVal,
+                keepQty: keepVal,
+                keepCtns: keepVal > 0 ? keepCtnsVal : '-',
+                fisik: totalFisik,
+                dif: difVal,
+                doneScDate: itemObj.doneScDate || (lockedSnapshots[clean] ? lockedSnapshots[clean].doneScDate : '') || '',
+                lockedAt: (lockedSnapshots[clean] && lockedSnapshots[clean].lockedAt) || getCurrentFormattedDate()
+            };
         }
 
         let scanIndexMap = new Map();
@@ -1302,8 +1338,10 @@
         // =========================================================================
         function getLockedSkus() {
             const lockedSkus = new Set(lockedTallySkus);
+            doneScSkus.forEach(s => { if (s) lockedSkus.add(s); });
+            Object.keys(lockedSnapshots || {}).forEach(s => { if (s) lockedSkus.add(s); });
             for (let i = 0; i < posData.length; i++) {
-                if (posData[i].status === "TALLY" || posData[i].status === "DONE SC") {
+                if (posData[i] && (posData[i].status === "TALLY" || posData[i].status === "DONE SC" || posData[i].finalStatus === "TALLY" || posData[i].finalStatus === "DONE SC")) {
                     lockedSkus.add(posData[i].sku);
                 }
             }
@@ -2101,7 +2139,9 @@
                     localforage.setItem(getStorageKey('rawScanRecords'), rawScanRecords),
                     localforage.setItem(getStorageKey('keepstockMap'), keepstockMap),
                     localforage.setItem(getStorageKey('keepstockRows'), keepstockRowsList),
-                    localforage.setItem(getStorageKey('doneScSkus'), Array.from(doneScSkus))
+                    localforage.setItem(getStorageKey('doneScSkus'), Array.from(doneScSkus)),
+                    localforage.setItem(getStorageKey('lockedTallySkus'), Array.from(lockedTallySkus)),
+                    localforage.setItem(getStorageKey('lockedSnapshots'), lockedSnapshots)
                 ];
                 if (includeMaster) tasks.push(localforage.setItem(getStorageKey('masterSystem'), masterSystem));
                 await Promise.all(tasks);
@@ -2161,6 +2201,7 @@
                 activityLogs: logsToSend,
                 deletedSkus: Array.from(deletedSkus),
                 doneScSkus: Array.from(doneScSkus),
+                lockedTallySkus: Array.from(lockedTallySkus),
                 doneScData: doneScList,
                 updatedAt: new Date().toISOString()
             };
@@ -2210,7 +2251,7 @@
         async function loadFromLocalStorage() {
             if (!currentStore) return;
             try {
-                const [savedRaw, savedMaster, savedPos, savedLogs, savedScanRecords, savedKeepstockMap, savedKeepstockRows, savedDeleted, savedDoneSc, savedImportedFiles, savedLockedTally] = await Promise.all([
+                const [savedRaw, savedMaster, savedPos, savedLogs, savedScanRecords, savedKeepstockMap, savedKeepstockRows, savedDeleted, savedDoneSc, savedImportedFiles, savedLockedTally, savedLockedSnaps] = await Promise.all([
                     localforage.getItem(getStorageKey('rawScanning')),
                     localforage.getItem(getStorageKey('masterSystem')),
                     localforage.getItem(getStorageKey('posData')),
@@ -2221,25 +2262,32 @@
                     localforage.getItem(getStorageKey('deletedSkus')),
                     localforage.getItem(getStorageKey('doneScSkus')),
                     localforage.getItem(getStorageKey('importedScanFiles')),
-                    localforage.getItem(getStorageKey('lockedTallySkus'))
+                    localforage.getItem(getStorageKey('lockedTallySkus')),
+                    localforage.getItem(getStorageKey('lockedSnapshots'))
                 ]);
                 deletedSkus = Array.isArray(savedDeleted) ? new Set(savedDeleted) : new Set();
                 doneScSkus = Array.isArray(savedDoneSc) ? new Set(savedDoneSc) : new Set();
                 lockedTallySkus = Array.isArray(savedLockedTally) ? new Set(savedLockedTally) : new Set();
+                lockedSnapshots = (savedLockedSnaps && typeof savedLockedSnaps === 'object') ? savedLockedSnaps : {};
                 importedScanFiles = Array.isArray(savedImportedFiles) ? savedImportedFiles : [];
                 rawScanning = savedRaw || []; masterSystem = savedMaster || {}; posData = savedPos || [];
                 activityLogs = savedLogs || []; rawScanRecords = savedScanRecords || [];
                 keepstockMap = savedKeepstockMap || {}; keepstockRowsList = savedKeepstockRows || [];
 
-                // Normalisasi & pulihkan status DONE SC serta data Check 1/2/3 lokal
+                // Normalisasi & pulihkan status DONE SC, TALLY terkunci, serta data Check 1/2/3 lokal
                 for (let i = 0; i < posData.length; i++) {
                     const it = posData[i];
-                    if (!it) continue;
+                    if (!it || !it.sku) continue;
+                    const cleanSku = cleanSkuValue(it.sku);
                     it.check1 = parseCheckStr(it.check1);
                     it.check2 = parseCheckStr(it.check2);
                     it.check3 = parseCheckStr(it.check3);
-                    if ((it.status === "DONE SC" || it.finalStatus === "DONE SC") && it.sku) {
-                        doneScSkus.add(String(it.sku).trim());
+                    if (it.status === "DONE SC" || it.finalStatus === "DONE SC" || it.doneScDate) {
+                        doneScSkus.add(cleanSku);
+                        if (!lockedSnapshots[cleanSku]) lockSkuSnapshot(cleanSku, it, 'DONE SC');
+                    } else if (it.status === "TALLY" || it.finalStatus === "TALLY" || (Number(it.dif) === 0 && (Number(it.sys) > 0 || Number(it.fisik) > 0))) {
+                        lockedTallySkus.add(cleanSku);
+                        if (!lockedSnapshots[cleanSku]) lockSkuSnapshot(cleanSku, it, 'TALLY');
                     }
                 }
                 loadTempCheckInputs();
@@ -2370,6 +2418,7 @@
                     posData = [];
                     doneScSkus = new Set();
                     lockedTallySkus = new Set();
+                    lockedSnapshots = {};
                     importedScanFiles = [];
                     tempCheckInputs = {};
                     selectedPosSkus.clear();
@@ -2399,12 +2448,52 @@
                     }
                 }
 
+                // PRA-DETEKSI LOCK TALLY & DONE SC DARI CLOUD SEBELUM MERGE KEEPSTOCK
+                // Mencegah data KS_[CABANG] baru mengubah SKU yang sudah TALLY / DONE SC menjadi UNTALLY
+                if (Array.isArray(data.doneScSkus)) {
+                    data.doneScSkus.forEach(s => {
+                        const clean = cleanSkuValue(s);
+                        if (clean && !deletedSkus.has(clean)) doneScSkus.add(clean);
+                    });
+                }
+                if (Array.isArray(data.lockedTallySkus)) {
+                    data.lockedTallySkus.forEach(s => {
+                        const clean = cleanSkuValue(s);
+                        if (clean && !deletedSkus.has(clean)) lockedTallySkus.add(clean);
+                    });
+                }
+                if (Array.isArray(data.posData)) {
+                    for (let i = 0; i < data.posData.length; i++) {
+                        const cp = data.posData[i];
+                        const cSku = cleanSkuValue(cp && cp.sku);
+                        if (!cSku || deletedSkus.has(cSku)) continue;
+                        const cpStatus = String(cp.status || cp.finalStatus || '').toUpperCase().trim();
+                        if (cpStatus === 'DONE SC' || (cp.doneScDate && String(cp.doneScDate).trim())) {
+                            doneScSkus.add(cSku);
+                            if (!lockedSnapshots[cSku]) lockSkuSnapshot(cSku, cp, 'DONE SC');
+                        } else if (cpStatus === 'TALLY' || (cp.dif !== undefined && Number(cp.dif) === 0 && (Number(cp.sys) > 0 || Number(cp.fisik) > 0))) {
+                            lockedTallySkus.add(cSku);
+                            if (!lockedSnapshots[cSku]) lockSkuSnapshot(cSku, cp, 'TALLY');
+                        } else {
+                            const metaPre = extractScanMetaTag(cp.scanTime);
+                            const cpSys = Number(cp.sys !== undefined ? cp.sys : cp.SYS) || 0;
+                            if (metaPre && cpSys > 0 && (metaPre.scanQty + metaPre.keepQty === cpSys)) {
+                                lockedTallySkus.add(cSku);
+                                if (!lockedSnapshots[cSku]) {
+                                    lockSkuSnapshot(cSku, { ...cp, sys: cpSys, fisikScan: metaPre.scanQty, keepQty: metaPre.keepQty, fisik: cpSys, dif: 0 }, 'TALLY');
+                                }
+                            }
+                        }
+                    }
+                }
+                const lockedSkusBeforeKs = getLockedSkus();
+
                 if (Array.isArray(data.keepstockData) && data.keepstockData.length > 0) {
                     const kMap = {};
                     for (let i = 0; i < data.keepstockData.length; i++) {
                         const row = data.keepstockData[i];
-                        const sku = String(row.sku || '').trim();
-                        if (!sku || deletedSkus.has(sku)) continue;
+                        const sku = cleanSkuValue(row && row.sku);
+                        if (!sku || deletedSkus.has(sku) || lockedSkusBeforeKs.has(sku)) continue;
                         const qty = Number(row.qty) || 0;
                         const rowCtns = normalizeCtnList(row.ctn);
                         if (sku && qty > 0) {
@@ -2417,10 +2506,11 @@
                         }
                     }
                     
-                    // SMART MERGE KEEPSTOCK (Hormati edit manual admin & bersihkan duplikat nomor karton)
+                    // SMART MERGE KEEPSTOCK (Hormati kunci TALLY/DONE SC, edit manual admin, & bersihkan duplikat nomor karton)
                     const ksKeys = Object.keys(kMap);
                     for (let i = 0; i < ksKeys.length; i++) {
                         const sku = ksKeys[i];
+                        if (lockedSkusBeforeKs.has(sku)) continue;
                         if (!showNotice && manualEditedKeepstock.has(sku)) continue;
                         if (keepstockMap[sku]) {
                             if (!showNotice && keepstockMap[sku].manualEdited) continue;
@@ -2562,6 +2652,13 @@
                             pItem.finalStatus = "DONE SC";
                             pItem.isLocked = true;
                             doneScSkus.add(cSku);
+                            if (!lockedSnapshots[cSku]) lockSkuSnapshot(cSku, pItem, 'DONE SC');
+                        } else if (cP.status === "TALLY" || cP.finalStatus === "TALLY" || lockedTallySkus.has(cSku)) {
+                            pItem.status = "TALLY";
+                            pItem.finalStatus = "TALLY";
+                            pItem.isLocked = true;
+                            lockedTallySkus.add(cSku);
+                            if (!lockedSnapshots[cSku]) lockSkuSnapshot(cSku, cP.status === "TALLY" ? cP : pItem, 'TALLY');
                         }
 
                         // Pastikan SKU yang punya data Check / DONE SC / fisikScan di POS tidak terhapus saat processToPOS()
@@ -2594,6 +2691,8 @@
                     }
                 }
                 saveDoneScSkus();
+                saveLockedTallySkus();
+                saveLockedSnapshots();
 
                 if (Array.isArray(data.recentLogs) && data.recentLogs.length > 0) {
                     const seenLogKeys = new Set(activityLogs.map(l => `${l.timestamp}|${l.action}|${l.target}|${l.details}`));
@@ -2796,7 +2895,7 @@
                     preservedLockedCount++;
                 }
             });
-            let validRows = 0, totalUnits = 0;
+            let validRows = 0, totalUnits = 0, skippedLockedCount = 0;
             const headerKeywords = new Set(['NO', 'NO CTN', 'NO_CTN', 'CTN', 'KARTON', 'ALAMAT KEEP STOCK', 'SKU', 'QTY', 'QTY BARU', 'JUMLAH', 'DESKRIPSI']);
 
             for (let i = 0; i < rowsArray.length; i++) {
@@ -2839,7 +2938,7 @@
 
                 if (!sku || qty <= 0) continue;
                 if (deletedSkus.has(sku)) deletedSkus.delete(sku);
-                if (lockedSkus.has(sku)) { validRows++; continue; }
+                if (lockedSkus.has(sku)) { validRows++; skippedLockedCount++; continue; }
 
                 const normCtns = normalizeCtnList(ctn);
                 const ctnJoined = normCtns.join(', ');
@@ -2881,7 +2980,7 @@
                 // tetap sinkronkan ke putaran lain (dan proteksi SKU locked jika ada).
                 const activeUrl = getActiveWebAppUrl();
                 const otherUrls = getAllRoundWebAppUrls().filter(u => u && u !== activeUrl);
-                if (preservedLockedCount > 0) {
+                if (preservedLockedCount > 0 || skippedLockedCount > 0) {
                     postMasterKeepstockToBothRoundsAsync({ action: "saveKeepstockData", storeCode: currentStore, keepstockRows: keepstockRowsList, updatedAt: new Date().toISOString() });
                 } else if (otherUrls.length > 0) {
                     const ksPayload = { action: "saveKeepstockData", storeCode: currentStore, keepstockRows: keepstockRowsList, updatedAt: new Date().toISOString() };
@@ -2891,7 +2990,7 @@
             if (!options.silentToast) {
                 showToast(`Keepstock berhasil ditarik${sourceInfo} ke ${targetSheet} (${skuCount.toLocaleString('id-ID')} SKU, ${totalCombinedUnits.toLocaleString('id-ID')} unit)!`, "success");
             }
-            return { ok: true, validRows, skuCount, totalUnits: totalCombinedUnits, preservedLockedCount };
+            return { ok: true, validRows, skuCount, totalUnits: totalCombinedUnits, preservedLockedCount: preservedLockedCount + skippedLockedCount };
         }
 
         // =========================================================================
@@ -2991,18 +3090,35 @@
                     : (isPrevDoneSc && prevSysValid > 0 && Number(master.sys) === 0 ? prevSysValid : (master.sys !== undefined ? Number(master.sys) : prevSysValid));
                 
                 const ksObj = keepstockMap[sku] || { qty: 0, ctns: ['-'] };
-                const keepQty = Number(ksObj.qty) || 0;
-                const keepCtns = (ksObj.ctns && ksObj.ctns.length > 0) ? ksObj.ctns.join(', ') : '-';
+                let keepQty = Number(ksObj.qty) || 0;
+                let keepCtns = (ksObj.ctns && ksObj.ctns.length > 0) ? ksObj.ctns.join(', ') : '-';
 
                 const isItemDoneSc = doneScSkus.has(sku) || prev.status === "DONE SC" || prev.finalStatus === "DONE SC";
                 const isLockedTally = !isItemDoneSc && lockedTallySkus.has(sku);
-                let fisikScan = resolvePureInputScanQty(sku, scan, prev, keepQty, sys);
-                if (isLockedTally) {
-                    fisikScan = Math.max(0, sys - keepQty);
+                const snap = lockedSnapshots[sku] || null;
+
+                let effSys = sys;
+                let fisikScan = resolvePureInputScanQty(sku, scan, prev, keepQty, effSys);
+
+                if (isItemDoneSc && snap) {
+                    if (snap.sys !== undefined && Number(snap.sys) > 0) effSys = Number(snap.sys);
+                    fisikScan = Math.max(0, Number(snap.fisikScan) || 0);
+                    keepQty = Math.max(0, Number(snap.keepQty) || 0);
+                    keepCtns = keepQty > 0 ? (snap.keepCtns || keepCtns) : '-';
+                } else if (isLockedTally) {
+                    if (snap) {
+                        if (snap.sys !== undefined && Number(snap.sys) > 0) effSys = Number(snap.sys);
+                        keepQty = Math.max(0, Number(snap.keepQty) || 0);
+                        keepCtns = keepQty > 0 ? (snap.keepCtns || keepCtns) : '-';
+                        fisikScan = Math.max(0, effSys - keepQty);
+                    } else {
+                        if (keepQty > effSys) { keepQty = 0; keepCtns = '-'; }
+                        fisikScan = Math.max(0, effSys - keepQty);
+                    }
                 }
 
                 // Abaikan & bersihkan data jika Sys = 0, Input Scan = 0, dan Keepstock = 0 (kecuali DONE SC atau Locked TALLY)
-                if (sys === 0 && fisikScan === 0 && keepQty === 0 && !isItemDoneSc && !isLockedTally) {
+                if (effSys === 0 && fisikScan === 0 && keepQty === 0 && !isItemDoneSc && !isLockedTally) {
                     continue;
                 }
 
@@ -3011,27 +3127,32 @@
                 if (keepQty > 0 || !scan.fromLegacyCloud) { scan.isPureScan = true; scan.fromLegacyCloud = false; }
                 cleanedRawScanning.push(scan);
                 
-                const totalFisik = calculateTotalFisik(fisikScan, keepQty);
-                const dif = totalFisik - sys;
-                const isTally = (dif === 0);
+                const totalFisik = isLockedTally ? effSys : calculateTotalFisik(fisikScan, keepQty);
+                const dif = isLockedTally ? 0 : (totalFisik - effSys);
+                const isTally = isLockedTally || (dif === 0);
                 if (isItemDoneSc) doneScSkus.add(sku);
+                else if (isTally && (effSys > 0 || totalFisik > 0)) lockedTallySkus.add(sku);
                 const preservedStatus = isItemDoneSc ? "DONE SC" : (isTally ? "TALLY" : "UNTALLY");
 
-                newPosData.push({
+                const posItemObj = {
                     globalIndex: newPosData.length,
                     rack: rack !== '-' ? rack : (master.rackMaster || '-'),
                     rackMaster: master.rackMaster || '-',
                     rackScan: rack !== '-' ? rack : '-',
-                    sku: sku, desc: master.desc, sys: sys, initialFisik: fisikScan,
+                    sku: sku, desc: master.desc, sys: effSys, initialFisik: fisikScan,
                     fisikScan: fisikScan, keepQty: keepQty, keepCtns: keepCtns,
                     fisik: totalFisik, dif: dif,
                     status: preservedStatus,
                     finalStatus: preservedStatus,
                     isLocked: isItemDoneSc || isTally,
-                    doneScDate: prev.doneScDate || (prev.check3 ? (typeof prev.check3 === 'string' ? (parseCheckStr(prev.check3)?.time || '') : (prev.check3.time || '')) : ''),
+                    doneScDate: prev.doneScDate || (snap && snap.doneScDate) || (prev.check3 ? (typeof prev.check3 === 'string' ? (parseCheckStr(prev.check3)?.time || '') : (prev.check3.time || '')) : ''),
                     check1: prev.check1 || null, check2: prev.check2 || null, check3: prev.check3 || null,
                     scanTime: stripScanMetaTag(scan.scanTime || '')
-                });
+                };
+                if ((isItemDoneSc || (isTally && (effSys > 0 || totalFisik > 0))) && !lockedSnapshots[sku]) {
+                    lockSkuSnapshot(sku, posItemObj, isItemDoneSc ? 'DONE SC' : 'TALLY');
+                }
+                newPosData.push(posItemObj);
             }
             if (cleanedRawScanning.length !== rawScanning.length) {
                 rawScanning = cleanedRawScanning;
@@ -3718,6 +3839,7 @@
                 }
 
                 doneScSkus.add(sku);
+                lockSkuSnapshot(sku, item, 'DONE SC');
             }
 
             // Simpan ke storage lokal dan kirim satu kali ke cloud
@@ -3808,7 +3930,9 @@
             lastLocalEditAt = Date.now();
             saveTempCheckInputs();
             doneScSkus.add(item.sku);
+            lockSkuSnapshot(item.sku, item, 'DONE SC');
             saveDoneScSkus();
+            saveLockedSnapshots();
 
             // 2. Kirim sinyal update status DONE SC langsung ke Google Apps Script / Spreadsheet
             postToCloudAsync({
@@ -3999,6 +4123,171 @@
                 if (!silent) showToast(`Berhasil memulihkan ${recoveredCount} data Check Untally dari riwayat Log!`, 'success');
             }
             return recoveredCount;
+        }
+
+        async function recoverAndLockTallyDoneScNow() {
+            showToast("Memulihkan & mengunci permanen semua SKU yang sudah TALLY / DONE SC...", "info");
+            lastLocalEditAt = Date.now();
+
+            // 1. Pulihkan dulu data Check / DONE SC dari Log Aktivitas jika ada yang tertinggal
+            recoverMissingChecksFromLogs(true);
+
+            // 2. Deteksi SKU yang pernah TALLY dari Log Verifikasi (Selisih: 0)
+            const logTallySkus = new Map();
+            const logDoneScSkus = new Set();
+            for (let i = 0; i < activityLogs.length; i++) {
+                const lg = activityLogs[i];
+                if (!lg || !lg.details) continue;
+                const act = String(lg.action || '').toUpperCase();
+                const targetSku = cleanSkuValue(lg.target);
+                if (act === 'DONE_SC_LOCK' && targetSku && targetSku !== '-') {
+                    logDoneScSkus.add(targetSku);
+                } else if (act === 'VERIFIKASI_UNTALLY' && targetSku && targetSku !== '-') {
+                    const mZero = String(lg.details).match(/Fisik Scan\s+(\d+)\s*\+\s*KS\s+(\d+)\s*=\s*(\d+)\s*\(Selisih:\s*0\)/i);
+                    if (mZero && !logTallySkus.has(targetSku)) {
+                        logTallySkus.set(targetSku, {
+                            fisikScan: parseInt(mZero[1], 10) || 0,
+                            keepQty: parseInt(mZero[2], 10) || 0
+                        });
+                    }
+                }
+            }
+
+            let recoveredTallyCount = 0;
+            let recoveredDoneScCount = 0;
+            let alreadyLockedCount = 0;
+            let keepstockCleaned = false;
+
+            for (let i = 0; i < posData.length; i++) {
+                const item = posData[i];
+                if (!item || !item.sku) continue;
+                const sku = cleanSkuValue(item.sku);
+                const sysVal = Number(item.sys) || 0;
+                const scanVal = Math.max(0, Number(item.fisikScan) || 0);
+                const keepVal = Math.max(0, Number(item.keepQty) || 0);
+
+                // A. DONE SC
+                if (doneScSkus.has(sku) || item.status === 'DONE SC' || item.finalStatus === 'DONE SC' || item.doneScDate || logDoneScSkus.has(sku)) {
+                    const wasNotDone = (item.status !== 'DONE SC');
+                    doneScSkus.add(sku);
+                    item.status = 'DONE SC';
+                    item.finalStatus = 'DONE SC';
+                    item.isLocked = true;
+                    if (!lockedSnapshots[sku]) lockSkuSnapshot(sku, item, 'DONE SC');
+                    if (wasNotDone) recoveredDoneScCount++;
+                    else alreadyLockedCount++;
+                    continue;
+                }
+
+                // B. Sudah TALLY saat ini -> Kunci permanen
+                if (item.status === 'TALLY' || item.finalStatus === 'TALLY' || (item.dif === 0 && (sysVal > 0 || scanVal > 0))) {
+                    lockedTallySkus.add(sku);
+                    item.status = 'TALLY';
+                    item.finalStatus = 'TALLY';
+                    item.isLocked = true;
+                    lockSkuSnapshot(sku, item, 'TALLY');
+                    alreadyLockedCount++;
+                    continue;
+                }
+
+                // C. UNTALLY akibat ketambahan Keepstock padahal sebelumnya sudah TALLY:
+                //    C1: Input Scan murni sudah persis sama dengan Sys (scanVal === sysVal && keepVal > 0)
+                //    C2: Tag scanTime [SCAN:X|KS:Y] sebelumnya berjumlah sama dengan Sys
+                //    C3: Log verifikasi mencatat Selisih: 0
+                let restoredKeepQty = null;
+                let restoredScanQty = null;
+
+                if (sysVal > 0 && keepVal > 0 && scanVal === sysVal) {
+                    restoredKeepQty = 0;
+                    restoredScanQty = sysVal;
+                } else {
+                    const meta = extractScanMetaTag(item.scanTime);
+                    if (meta && sysVal > 0 && (meta.scanQty + meta.keepQty === sysVal)) {
+                        restoredKeepQty = meta.keepQty;
+                        restoredScanQty = meta.scanQty;
+                    } else if (logTallySkus.has(sku) && sysVal > 0) {
+                        const lt = logTallySkus.get(sku);
+                        if (lt.fisikScan + lt.keepQty === sysVal) {
+                            restoredKeepQty = lt.keepQty;
+                            restoredScanQty = lt.fisikScan;
+                        }
+                    }
+                }
+
+                if (restoredKeepQty !== null && restoredScanQty !== null) {
+                    item.fisikScan = restoredScanQty;
+                    item.keepQty = restoredKeepQty;
+                    item.keepCtns = restoredKeepQty > 0 ? item.keepCtns : '-';
+                    item.fisik = sysVal;
+                    item.dif = 0;
+                    item.status = 'TALLY';
+                    item.finalStatus = 'TALLY';
+                    item.isLocked = true;
+
+                    if (restoredKeepQty === 0) {
+                        if (keepstockMap[sku]) { delete keepstockMap[sku]; keepstockCleaned = true; }
+                    } else {
+                        const existingCtns = (keepstockMap[sku] && keepstockMap[sku].ctns) ? normalizeCtnList(keepstockMap[sku].ctns) : ['-'];
+                        keepstockMap[sku] = { qty: restoredKeepQty, ctns: existingCtns };
+                        keepstockCleaned = true;
+                    }
+
+                    if (scanIndexMap.has(sku)) {
+                        const rItem = rawScanning[scanIndexMap.get(sku)];
+                        rItem.qty = restoredScanQty;
+                        rItem.inputScanQty = restoredScanQty;
+                        rItem.isPureScan = true;
+                    }
+
+                    lockedTallySkus.add(sku);
+                    lockSkuSnapshot(sku, item, 'TALLY');
+                    recoveredTallyCount++;
+                }
+            }
+
+            if (keepstockCleaned) {
+                keepstockRowsList = [];
+                Object.keys(keepstockMap).forEach(sku => {
+                    const cleanCtns = normalizeCtnList(keepstockMap[sku].ctns);
+                    keepstockMap[sku].ctns = cleanCtns;
+                    keepstockRowsList.push({
+                        ctn: cleanCtns.join(', '),
+                        sku: sku,
+                        qty: Number(keepstockMap[sku].qty) || 0,
+                        desc: (masterSystem[sku] && masterSystem[sku].desc) || 'DESKRIPSI TIDAK TERDAFTAR'
+                    });
+                });
+            }
+
+            saveDoneScSkus();
+            saveLockedTallySkus();
+            saveLockedSnapshots();
+            processToPOS();
+            renderActiveTabUI();
+
+            await saveToLocalStorage(false, false, true);
+            if (keepstockCleaned) {
+                await postMasterKeepstockToBothRoundsAsync({
+                    action: "saveKeepstockData",
+                    storeCode: currentStore,
+                    keepstockRows: keepstockRowsList,
+                    updatedAt: new Date().toISOString()
+                });
+            }
+            await uploadAllDataToCloud();
+
+            const remainingUntally = posData.filter(p => p.status === 'UNTALLY').length;
+            const totalLockedAll = lockedTallySkus.size + doneScSkus.size;
+            recordActivity(
+                'LOCK_TALLY_SC',
+                `${totalLockedAll} SKU`,
+                `Pulihkan & Lock: +${recoveredTallyCount} TALLY, +${recoveredDoneScCount} DONE SC dipulihkan (Total terkunci: ${totalLockedAll} SKU, Sisa Untally: ${remainingUntally})`,
+                'ADMIN'
+            );
+            showToast(
+                `Selesai! Dipulihkan: ${recoveredTallyCount.toLocaleString('id-ID')} TALLY & ${recoveredDoneScCount.toLocaleString('id-ID')} DONE SC. Total terkunci permanen: ${totalLockedAll.toLocaleString('id-ID')} SKU (Sisa Untally: ${remainingUntally.toLocaleString('id-ID')}).`,
+                'success'
+            );
         }
 
         async function recoverMissingChecksNow() {
@@ -4765,6 +5054,7 @@
             deletedSkus = new Set();
             doneScSkus = new Set();
             lockedTallySkus = new Set();
+            lockedSnapshots = {};
             importedScanFiles = [];
             tempCheckInputs = {};
             selectedPosSkus.clear();
@@ -5114,6 +5404,8 @@
                 saveDoneScSkus();
                 lockedTallySkus.clear();
                 saveLockedTallySkus();
+                lockedSnapshots = {};
+                saveLockedSnapshots();
                 importedScanFiles = [];
                 saveImportedScanFiles();
                 selectedPosSkus.clear();
