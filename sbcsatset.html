@@ -255,25 +255,36 @@
     <!-- MODAL LIVE CAMERA BARCODE SCANNER -->
     <div id="cameraScannerModal" class="fixed inset-0 bg-slate-950/95 backdrop-blur-lg z-[120] hidden flex flex-col items-center justify-between p-4 no-print">
         <div class="w-full max-w-md flex items-center justify-between pt-2">
-            <span id="scanTypeBadge" class="bg-amber-500/20 text-amber-300 text-xs px-3 py-1 rounded-full font-bold border border-amber-500/30 uppercase tracking-wider">SCAN RAK</span>
+            <div class="flex flex-col gap-1">
+                <span id="scanTypeBadge" class="w-fit bg-amber-500/20 text-amber-300 text-xs px-3 py-1 rounded-full font-bold border border-amber-500/30 uppercase tracking-wider">SCAN RAK</span>
+                <span id="cameraStatusText" class="text-[11px] text-sky-300 font-medium">Menyiapkan kamera...</span>
+            </div>
             <button onclick="closeCameraScanner()" class="w-10 h-10 bg-slate-800/80 text-slate-300 rounded-full flex items-center justify-center active:scale-95 transition-all">
                 <i class="fa-solid fa-xmark text-lg"></i>
             </button>
         </div>
         <div class="relative w-full max-w-sm aspect-[4/3] bg-slate-900 rounded-3xl overflow-hidden border-2 border-sky-500/50 my-auto shadow-2xl flex items-center justify-center">
-            <div id="qr-reader" class="w-full h-full object-cover"></div>
+            <video id="nativeBarcodeVideo" playsinline autoplay muted class="hidden w-full h-full object-cover"></video>
+            <div id="qr-reader" class="w-full h-full"></div>
             <div class="animate-laser pointer-events-none"></div>
             <div class="absolute inset-0 border-2 border-dashed border-sky-400/30 rounded-3xl pointer-events-none"></div>
         </div>
-        <div class="w-full max-w-md bg-slate-900/80 p-4 rounded-2xl border border-slate-800/80 flex items-center justify-around gap-4 backdrop-blur-md">
-            <button onclick="toggleTorch()" id="btnTorch" class="flex flex-col items-center gap-1 text-slate-400 active:text-amber-400">
-                <i class="fa-solid fa-lightbulb text-xl"></i>
-                <span class="text-[10px] font-semibold">Senter</span>
-            </button>
-            <button onclick="switchCamera()" class="flex flex-col items-center gap-1 text-slate-400 active:text-sky-400">
-                <i class="fa-solid fa-camera-rotate text-xl"></i>
-                <span class="text-[10px] font-semibold">Ganti Kamera</span>
-            </button>
+        <div class="w-full max-w-md space-y-2">
+            <div id="cameraZoomControls" class="hidden flex items-center justify-center gap-2">
+                <button type="button" onclick="setCameraZoom(1)" class="px-3 py-1 rounded-lg bg-slate-800 hover:bg-sky-500 hover:text-slate-950 text-xs font-bold text-slate-200 border border-slate-700">1x</button>
+                <button type="button" onclick="setCameraZoom(2)" class="px-3 py-1 rounded-lg bg-slate-800 hover:bg-sky-500 hover:text-slate-950 text-xs font-bold text-slate-200 border border-slate-700">2x</button>
+                <button type="button" onclick="setCameraZoom(3)" class="px-3 py-1 rounded-lg bg-slate-800 hover:bg-sky-500 hover:text-slate-950 text-xs font-bold text-slate-200 border border-slate-700">3x</button>
+            </div>
+            <div class="w-full bg-slate-900/80 p-4 rounded-2xl border border-slate-800/80 flex items-center justify-around gap-4 backdrop-blur-md">
+                <button type="button" onclick="toggleTorch()" id="btnTorch" class="flex flex-col items-center gap-1 text-slate-400 active:text-amber-400">
+                    <i class="fa-solid fa-lightbulb text-xl"></i>
+                    <span class="text-[10px] font-semibold">Senter</span>
+                </button>
+                <button type="button" onclick="switchCamera()" class="flex flex-col items-center gap-1 text-slate-400 active:text-sky-400">
+                    <i class="fa-solid fa-camera-rotate text-xl"></i>
+                    <span class="text-[10px] font-semibold">Ganti Kamera</span>
+                </button>
+            </div>
         </div>
     </div>
 
@@ -4194,9 +4205,20 @@
             else showToast('Seluruh SKU sudah sesuai rumus: Total Fisik = Input Scan + Keepstock (tidak ada ekstra).', 'info');
         }
 
-        // Camera / Scanner
+        // Camera / Scanner (Dual Engine: Native BarcodeDetector HD + Full-Frame Html5Qrcode HD)
         let isCameraScanLocked = false;
         let activeFacingMode = 'environment';
+        let nativeMediaStream = null;
+        let nativeVideoTrack = null;
+        let nativeScanLoopTimer = null;
+        let nativeBarcodeDetector = null;
+
+        function setCameraStatus(msg, isErr = false) {
+            const el = document.getElementById('cameraStatusText');
+            if (!el) return;
+            el.innerText = msg;
+            el.className = isErr ? "text-[11px] text-rose-400 font-bold" : "text-[11px] text-sky-300 font-medium";
+        }
 
         function playScanBeep() {
             try {
@@ -4216,37 +4238,142 @@
             } catch (e) {}
         }
 
+        async function handleDecodedBarcode(decodedText) {
+            if (isCameraScanLocked) return;
+            const cleanCode = String(decodedText || '').trim();
+            if (!cleanCode) return;
+            isCameraScanLocked = true;
+            playScanBeep();
+
+            await closeCameraScanner();
+            if (currentTargetField === 'RAK') {
+                document.getElementById('inputRack').value = cleanCode.toUpperCase();
+                showToast(`Rak terbaca: ${cleanCode.toUpperCase()}`, "success");
+                document.getElementById('inputSKU').focus();
+            } else {
+                document.getElementById('inputSKU').value = cleanCode;
+                lookupSkuSystemInfo();
+                const rackVal = document.getElementById('inputRack').value.trim();
+                if (!rackVal) {
+                    showToast(`SKU ${cleanCode} terbaca! Isi LOKASI / RAK terlebih dahulu lalu klik SIMPAN SCAN.`, "warning");
+                    document.getElementById('inputRack').focus();
+                } else {
+                    document.getElementById('scanForm').requestSubmit();
+                }
+            }
+        }
+
         async function stopAndClearCamera() {
-            if (!html5QrCode) return;
-            const instance = html5QrCode;
-            html5QrCode = null;
+            if (nativeScanLoopTimer) {
+                clearTimeout(nativeScanLoopTimer);
+                nativeScanLoopTimer = null;
+            }
+            if (nativeMediaStream) {
+                try { nativeMediaStream.getTracks().forEach(t => t.stop()); } catch (e) {}
+                nativeMediaStream = null;
+                nativeVideoTrack = null;
+            }
+            const videoEl = document.getElementById('nativeBarcodeVideo');
+            if (videoEl) {
+                try { videoEl.pause(); videoEl.srcObject = null; } catch (e) {}
+                videoEl.classList.add('hidden');
+            }
+            const zoomEl = document.getElementById('cameraZoomControls');
+            if (zoomEl) zoomEl.classList.add('hidden');
+
+            if (html5QrCode) {
+                const instance = html5QrCode;
+                html5QrCode = null;
+                try {
+                    if (typeof instance.isScanning === 'boolean' ? instance.isScanning : true) {
+                        await instance.stop();
+                    }
+                } catch (e) {}
+                try { await instance.clear(); } catch (e) {}
+            }
+            const qrReaderEl = document.getElementById('qr-reader');
+            if (qrReaderEl) qrReaderEl.innerHTML = '';
+
             isTorchOn = false;
             const btnTorch = document.getElementById('btnTorch');
             if (btnTorch) btnTorch.className = "flex flex-col items-center gap-1 text-slate-400 active:text-amber-400";
-            try {
-                if (typeof instance.isScanning === 'boolean' ? instance.isScanning : true) {
-                    await instance.stop();
-                }
-            } catch (e) {}
-            try {
-                await instance.clear();
-            } catch (e) {}
         }
 
-        function getSupportedBarcodeFormats() {
-            if (typeof Html5QrcodeSupportedFormats === 'undefined') return undefined;
-            const F = Html5QrcodeSupportedFormats;
-            return [
-                F.EAN_13, F.EAN_8, F.CODE_128, F.CODE_39,
-                F.CODE_93, F.UPC_A, F.UPC_E, F.ITF, F.QR_CODE
-            ].filter(v => v !== undefined);
+        async function initNativeBarcodeDetector() {
+            if (typeof window.BarcodeDetector === 'undefined') return null;
+            try {
+                const desired = ['ean_13', 'ean_8', 'code_128', 'code_39', 'code_93', 'upc_a', 'upc_e', 'itf', 'qr_code'];
+                let supported = desired;
+                if (typeof window.BarcodeDetector.getSupportedFormats === 'function') {
+                    const avail = await window.BarcodeDetector.getSupportedFormats();
+                    supported = desired.filter(f => avail.includes(f));
+                }
+                if (supported.length === 0) return null;
+                return new window.BarcodeDetector({ formats: supported });
+            } catch (e) {
+                return null;
+            }
+        }
+
+        async function startNativeBarcodeStream(cameraConfigOrId) {
+            const detector = await initNativeBarcodeDetector();
+            if (!detector) return false;
+            nativeBarcodeDetector = detector;
+
+            const videoConstraints = (typeof cameraConfigOrId === 'string')
+                ? { deviceId: { exact: cameraConfigOrId }, width: { ideal: 1280 }, height: { ideal: 720 } }
+                : { facingMode: { ideal: cameraConfigOrId.facingMode || 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } };
+
+            try {
+                nativeMediaStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
+                const videoEl = document.getElementById('nativeBarcodeVideo');
+                const qrReaderEl = document.getElementById('qr-reader');
+                if (qrReaderEl) qrReaderEl.classList.add('hidden');
+                if (!videoEl) return false;
+
+                videoEl.srcObject = nativeMediaStream;
+                videoEl.classList.remove('hidden');
+                await videoEl.play();
+
+                nativeVideoTrack = nativeMediaStream.getVideoTracks()[0] || null;
+                if (nativeVideoTrack && typeof nativeVideoTrack.getCapabilities === 'function') {
+                    const caps = nativeVideoTrack.getCapabilities();
+                    if (caps && caps.focusMode && caps.focusMode.includes('continuous')) {
+                        nativeVideoTrack.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+                    }
+                    if (caps && caps.zoom && caps.zoom.max > 1) {
+                        const zoomEl = document.getElementById('cameraZoomControls');
+                        if (zoomEl) zoomEl.classList.remove('hidden');
+                    }
+                }
+
+                setCameraStatus("Kamera Aktif (Native HD) — Arahkan ke Barcode");
+
+                const scanTick = async () => {
+                    if (!nativeMediaStream || isCameraScanLocked) return;
+                    try {
+                        if (videoEl.readyState >= 2) {
+                            const barcodes = await nativeBarcodeDetector.detect(videoEl);
+                            if (barcodes && barcodes.length > 0 && barcodes[0].rawValue) {
+                                await handleDecodedBarcode(barcodes[0].rawValue);
+                                return;
+                            }
+                        }
+                    } catch (e) {}
+                    if (nativeMediaStream && !isCameraScanLocked) {
+                        nativeScanLoopTimer = setTimeout(scanTick, 120);
+                    }
+                };
+                nativeScanLoopTimer = setTimeout(scanTick, 150);
+                return true;
+            } catch (err) {
+                console.error("Native camera stream error:", err);
+                await stopAndClearCamera();
+                return false;
+            }
         }
 
         async function openCameraScanner(targetField) {
-            if (typeof Html5Qrcode === 'undefined') {
-                showToast("Library scanner kamera belum termuat. Periksa koneksi internet lalu muat ulang halaman.", "error");
-                return;
-            }
             const isLocalhost = location.hostname === 'localhost' || location.hostname === '127.0.0.1';
             if (!window.isSecureContext && !isLocalhost) {
                 showToast("Kamera diblokir browser karena halaman tidak dibuka lewat HTTPS. Buka lewat link https:// (GitHub Pages) agar kamera bisa menyala.", "error");
@@ -4259,120 +4386,117 @@
 
             currentTargetField = targetField;
             document.getElementById('scanTypeBadge').innerText = `SCAN ${targetField}`;
+            setCameraStatus("Menyalakan kamera HD...");
             document.getElementById('cameraScannerModal').classList.remove('hidden');
 
             activeFacingMode = 'environment';
-            const started = await startCameraStream({ facingMode: 'environment' });
+            let started = await startCameraStream({ facingMode: 'environment' });
             if (!started) {
-                const fallbackStarted = await startCameraStream({ facingMode: 'user' });
-                if (!fallbackStarted) {
-                    try {
-                        const cameras = await Html5Qrcode.getCameras();
-                        if (cameras && cameras.length > 0) {
-                            availableCameras = cameras;
-                            currentCameraIdx = 0;
-                            currentCameraId = cameras[0].id;
-                            const idStarted = await startCameraStream(currentCameraId);
-                            if (!idStarted) {
-                                showToast("Gagal menyalakan kamera. Pastikan izin kamera di browser sudah diizinkan.", "error");
-                                await closeCameraScanner();
-                            }
-                        } else {
-                            showToast("Kamera tidak ditemukan pada perangkat ini.", "error");
-                            await closeCameraScanner();
-                        }
-                    } catch (err) {
-                        showToast("Izin kamera ditolak atau tidak tersedia.", "error");
-                        await closeCameraScanner();
-                    }
-                    return;
-                }
+                activeFacingMode = 'user';
+                started = await startCameraStream({ facingMode: 'user' });
+            }
+            if (!started) {
+                setCameraStatus("Gagal menyalakan kamera — cek izin kamera browser", true);
+                showToast("Gagal menyalakan kamera. Pastikan izin kamera di browser sudah diizinkan.", "error");
+                return;
             }
 
             // Muat daftar kamera di latar belakang untuk tombol Ganti Kamera
-            Html5Qrcode.getCameras().then(cameras => {
-                if (cameras && cameras.length > 0) availableCameras = cameras;
-            }).catch(() => {});
+            if (navigator.mediaDevices.enumerateDevices) {
+                navigator.mediaDevices.enumerateDevices().then(devs => {
+                    const cams = devs.filter(d => d.kind === 'videoinput').map(d => ({ id: d.deviceId, label: d.label }));
+                    if (cams.length > 0) availableCameras = cams;
+                }).catch(() => {});
+            }
         }
 
         async function startCameraStream(cameraConfigOrId) {
             await stopAndClearCamera();
             isCameraScanLocked = false;
 
-            const readerEl = document.getElementById('qr-reader');
-            if (readerEl) readerEl.innerHTML = '';
+            // 1. Prioritaskan Native BarcodeDetector HD (sangat cepat & akurat untuk barcode 1D produk di Chrome Android)
+            const nativeOk = await startNativeBarcodeStream(cameraConfigOrId);
+            if (nativeOk) return true;
 
-            const formats = getSupportedBarcodeFormats();
-            const ctorConfig = {
-                verbose: false,
-                experimentalFeatures: { useBarCodeDetectorIfSupported: true }
-            };
-            if (formats && formats.length > 0) ctorConfig.formatsToSupport = formats;
+            // 2. Fallback ke Html5Qrcode Full-Frame HD (tanpa pemotongan qrbox & tanpa experimentalFeatures yang rawan error)
+            if (typeof Html5Qrcode === 'undefined') {
+                setCameraStatus("Library scanner belum termuat (cek internet)", true);
+                return false;
+            }
+
+            const readerEl = document.getElementById('qr-reader');
+            if (readerEl) {
+                readerEl.classList.remove('hidden');
+                readerEl.innerHTML = '';
+            }
 
             const scanConfig = {
                 fps: 15,
-                qrbox: (viewfinderWidth, viewfinderHeight) => {
-                    const w = Math.max(120, Math.min(320, Math.floor(viewfinderWidth * 0.85)));
-                    const h = Math.max(80, Math.min(180, Math.floor(viewfinderHeight * 0.5)));
-                    return { width: w, height: h };
-                },
-                aspectRatio: 1.333
+                videoConstraints: (typeof cameraConfigOrId === 'string')
+                    ? { deviceId: { exact: cameraConfigOrId }, width: { ideal: 1280 }, height: { ideal: 720 } }
+                    : { facingMode: { ideal: cameraConfigOrId.facingMode || 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }
             };
 
             try {
-                html5QrCode = new Html5Qrcode("qr-reader", ctorConfig);
+                html5QrCode = new Html5Qrcode("qr-reader", { verbose: false });
                 await html5QrCode.start(
                     cameraConfigOrId,
                     scanConfig,
-                    async (decodedText) => {
-                        if (isCameraScanLocked) return;
-                        const cleanCode = String(decodedText || '').trim();
-                        if (!cleanCode) return;
-                        isCameraScanLocked = true;
-                        playScanBeep();
-
-                        await closeCameraScanner();
-                        if (currentTargetField === 'RAK') {
-                            document.getElementById('inputRack').value = cleanCode.toUpperCase();
-                            showToast(`Rak terbaca: ${cleanCode.toUpperCase()}`, "success");
-                            document.getElementById('inputSKU').focus();
-                        } else {
-                            document.getElementById('inputSKU').value = cleanCode;
-                            lookupSkuSystemInfo();
-                            const rackVal = document.getElementById('inputRack').value.trim();
-                            if (!rackVal) {
-                                showToast(`SKU ${cleanCode} terbaca! Isi LOKASI / RAK terlebih dahulu lalu klik SIMPAN SCAN.`, "warning");
-                                document.getElementById('inputRack').focus();
-                            } else {
-                                document.getElementById('scanForm').requestSubmit();
-                            }
-                        }
-                    },
+                    async (decodedText) => { await handleDecodedBarcode(decodedText); },
                     () => {}
                 );
+                setCameraStatus("Kamera Aktif (HD Full-Frame) — Arahkan ke Barcode");
                 return true;
             } catch (err) {
-                console.error("Camera start error:", err);
+                console.error("Html5Qrcode start error:", err);
                 await stopAndClearCamera();
                 return false;
             }
         }
 
+        function setCameraZoom(level) {
+            const track = nativeVideoTrack;
+            if (!track || typeof track.getCapabilities !== 'function') {
+                showToast("Zoom tidak didukung kamera ini.", "info");
+                return;
+            }
+            const caps = track.getCapabilities();
+            if (!caps || !caps.zoom) {
+                showToast("Zoom tidak didukung kamera ini.", "info");
+                return;
+            }
+            const clamped = Math.max(caps.zoom.min || 1, Math.min(caps.zoom.max || 1, Number(level) || 1));
+            track.applyConstraints({ advanced: [{ zoom: clamped }] })
+                .then(() => showToast(`Zoom kamera: ${clamped.toFixed(1)}x`, "info"))
+                .catch(() => showToast("Gagal mengatur zoom kamera.", "warning"));
+        }
+
         function toggleTorch() {
-            if (!html5QrCode) return;
             const nextTorch = !isTorchOn;
-            try {
-                html5QrCode.applyVideoConstraints({ advanced: [{ torch: nextTorch }] }).then(() => {
+            const applyUi = (ok) => {
+                if (ok) {
                     isTorchOn = nextTorch;
                     const btn = document.getElementById('btnTorch');
                     if (btn) btn.className = isTorchOn ? "flex flex-col items-center gap-1 text-amber-400" : "flex flex-col items-center gap-1 text-slate-400 active:text-amber-400";
-                }).catch(() => {
+                } else {
                     isTorchOn = false;
                     showToast("Fitur senter tidak didukung oleh kamera ini.", "warning");
-                });
+                }
+            };
+
+            if (nativeVideoTrack) {
+                nativeVideoTrack.applyConstraints({ advanced: [{ torch: nextTorch }] })
+                    .then(() => applyUi(true))
+                    .catch(() => applyUi(false));
+                return;
+            }
+            if (!html5QrCode) return;
+            try {
+                html5QrCode.applyVideoConstraints({ advanced: [{ torch: nextTorch }] })
+                    .then(() => applyUi(true))
+                    .catch(() => applyUi(false));
             } catch (e) {
-                isTorchOn = false;
-                showToast("Fitur senter tidak tersedia.", "warning");
+                applyUi(false);
             }
         }
 
@@ -4380,10 +4504,12 @@
             if (availableCameras && availableCameras.length > 1) {
                 currentCameraIdx = (currentCameraIdx + 1) % availableCameras.length;
                 currentCameraId = availableCameras[currentCameraIdx].id;
+                setCameraStatus("Mengganti kamera...");
                 const ok = await startCameraStream(currentCameraId);
                 if (!ok) showToast("Gagal beralih ke kamera berikutnya.", "warning");
             } else {
                 activeFacingMode = (activeFacingMode === 'environment') ? 'user' : 'environment';
+                setCameraStatus("Mengganti kamera...");
                 const ok = await startCameraStream({ facingMode: activeFacingMode });
                 if (!ok) {
                     activeFacingMode = (activeFacingMode === 'environment') ? 'user' : 'environment';
