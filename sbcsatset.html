@@ -14,6 +14,9 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/localforage/1.10.0/localforage.min.js"></script>
     <!-- HTML5 QRCode Scanner Library -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
+    <!-- Quagga2 Dedicated 1D Barcode Scanner Library -->
+    <script src="https://cdn.jsdelivr.net/npm/@ericblade/quagga2@1.8.4/dist/quagga.min.js"></script>
+
 
     <style>
         ::-webkit-scrollbar { width: 4px; height: 4px; }
@@ -280,10 +283,15 @@
                     <i class="fa-solid fa-lightbulb text-xl"></i>
                     <span class="text-[10px] font-semibold">Senter</span>
                 </button>
+                <button type="button" onclick="triggerBarcodePhotoCapture()" class="flex flex-col items-center gap-1 text-emerald-400 active:text-emerald-300">
+                    <i class="fa-solid fa-camera text-xl"></i>
+                    <span class="text-[10px] font-semibold">Foto Barcode</span>
+                </button>
                 <button type="button" onclick="switchCamera()" class="flex flex-col items-center gap-1 text-slate-400 active:text-sky-400">
                     <i class="fa-solid fa-camera-rotate text-xl"></i>
                     <span class="text-[10px] font-semibold">Ganti Kamera</span>
                 </button>
+                <input type="file" id="hiddenBarcodePhotoInput" accept="image/*" capture="environment" class="hidden" onchange="onBarcodePhotoSelected(event)">
             </div>
         </div>
     </div>
@@ -4205,13 +4213,26 @@
             else showToast('Seluruh SKU sudah sesuai rumus: Total Fisik = Input Scan + Keepstock (tidak ada ekstra).', 'info');
         }
 
-        // Camera / Scanner (Dual Engine: Native BarcodeDetector HD + Full-Frame Html5Qrcode HD)
+        // Camera / Scanner (Unified HD Video + Parallel Native BarcodeDetector & Quagga2 1D Decoder + Photo Fallback)
         let isCameraScanLocked = false;
         let activeFacingMode = 'environment';
         let nativeMediaStream = null;
         let nativeVideoTrack = null;
         let nativeScanLoopTimer = null;
         let nativeBarcodeDetector = null;
+        let isDecodingFrame = false;
+        let lastQuaggaCode = '';
+        let lastQuaggaCount = 0;
+
+        const QUAGGA_1D_READERS = [
+            'code_128_reader',
+            'ean_reader',
+            'ean_8_reader',
+            'code_39_reader',
+            'upc_reader',
+            'upc_e_reader',
+            'i2of5_reader'
+        ];
 
         function setCameraStatus(msg, isErr = false) {
             const el = document.getElementById('cameraStatusText');
@@ -4264,6 +4285,9 @@
         }
 
         async function stopAndClearCamera() {
+            isDecodingFrame = false;
+            lastQuaggaCode = '';
+            lastQuaggaCount = 0;
             if (nativeScanLoopTimer) {
                 clearTimeout(nativeScanLoopTimer);
                 nativeScanLoopTimer = null;
@@ -4315,62 +4339,33 @@
             }
         }
 
-        async function startNativeBarcodeStream(cameraConfigOrId) {
-            const detector = await initNativeBarcodeDetector();
-            if (!detector) return false;
-            nativeBarcodeDetector = detector;
-
-            const videoConstraints = (typeof cameraConfigOrId === 'string')
-                ? { deviceId: { exact: cameraConfigOrId }, width: { ideal: 1280 }, height: { ideal: 720 } }
-                : { facingMode: { ideal: cameraConfigOrId.facingMode || 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } };
-
-            try {
-                nativeMediaStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
-                const videoEl = document.getElementById('nativeBarcodeVideo');
-                const qrReaderEl = document.getElementById('qr-reader');
-                if (qrReaderEl) qrReaderEl.classList.add('hidden');
-                if (!videoEl) return false;
-
-                videoEl.srcObject = nativeMediaStream;
-                videoEl.classList.remove('hidden');
-                await videoEl.play();
-
-                nativeVideoTrack = nativeMediaStream.getVideoTracks()[0] || null;
-                if (nativeVideoTrack && typeof nativeVideoTrack.getCapabilities === 'function') {
-                    const caps = nativeVideoTrack.getCapabilities();
-                    if (caps && caps.focusMode && caps.focusMode.includes('continuous')) {
-                        nativeVideoTrack.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
-                    }
-                    if (caps && caps.zoom && caps.zoom.max > 1) {
-                        const zoomEl = document.getElementById('cameraZoomControls');
-                        if (zoomEl) zoomEl.classList.remove('hidden');
-                    }
-                }
-
-                setCameraStatus("Kamera Aktif (Native HD) — Arahkan ke Barcode");
-
-                const scanTick = async () => {
-                    if (!nativeMediaStream || isCameraScanLocked) return;
-                    try {
-                        if (videoEl.readyState >= 2) {
-                            const barcodes = await nativeBarcodeDetector.detect(videoEl);
-                            if (barcodes && barcodes.length > 0 && barcodes[0].rawValue) {
-                                await handleDecodedBarcode(barcodes[0].rawValue);
+        function decodeCanvasWithQuagga(dataUrl) {
+            return new Promise((resolve) => {
+                if (typeof window.Quagga === 'undefined') { resolve(null); return; }
+                try {
+                    window.Quagga.decodeSingle({
+                        src: dataUrl,
+                        numOfWorkers: 0,
+                        locate: true,
+                        inputStream: { size: 800 },
+                        decoder: { readers: QUAGGA_1D_READERS }
+                    }, (result) => {
+                        if (result && result.codeResult && result.codeResult.code) {
+                            const errs = (result.codeResult.decodedCodes || [])
+                                .filter(c => c && typeof c.error === 'number')
+                                .map(c => c.error);
+                            const avgErr = errs.length > 0 ? (errs.reduce((a, b) => a + b, 0) / errs.length) : 0;
+                            if (avgErr <= 0.25) {
+                                resolve(result.codeResult.code);
                                 return;
                             }
                         }
-                    } catch (e) {}
-                    if (nativeMediaStream && !isCameraScanLocked) {
-                        nativeScanLoopTimer = setTimeout(scanTick, 120);
-                    }
-                };
-                nativeScanLoopTimer = setTimeout(scanTick, 150);
-                return true;
-            } catch (err) {
-                console.error("Native camera stream error:", err);
-                await stopAndClearCamera();
-                return false;
-            }
+                        resolve(null);
+                    });
+                } catch (e) {
+                    resolve(null);
+                }
+            });
         }
 
         async function openCameraScanner(targetField) {
@@ -4401,7 +4396,6 @@
                 return;
             }
 
-            // Muat daftar kamera di latar belakang untuk tombol Ganti Kamera
             if (navigator.mediaDevices.enumerateDevices) {
                 navigator.mediaDevices.enumerateDevices().then(devs => {
                     const cams = devs.filter(d => d.kind === 'videoinput').map(d => ({ id: d.deviceId, label: d.label }));
@@ -4413,44 +4407,171 @@
         async function startCameraStream(cameraConfigOrId) {
             await stopAndClearCamera();
             isCameraScanLocked = false;
+            lastQuaggaCode = '';
+            lastQuaggaCount = 0;
 
-            // 1. Prioritaskan Native BarcodeDetector HD (sangat cepat & akurat untuk barcode 1D produk di Chrome Android)
-            const nativeOk = await startNativeBarcodeStream(cameraConfigOrId);
-            if (nativeOk) return true;
+            nativeBarcodeDetector = await initNativeBarcodeDetector();
+            const hasQuagga = (typeof window.Quagga !== 'undefined');
 
-            // 2. Fallback ke Html5Qrcode Full-Frame HD (tanpa pemotongan qrbox & tanpa experimentalFeatures yang rawan error)
-            if (typeof Html5Qrcode === 'undefined') {
-                setCameraStatus("Library scanner belum termuat (cek internet)", true);
-                return false;
-            }
-
-            const readerEl = document.getElementById('qr-reader');
-            if (readerEl) {
-                readerEl.classList.remove('hidden');
-                readerEl.innerHTML = '';
-            }
-
-            const scanConfig = {
-                fps: 15,
-                videoConstraints: (typeof cameraConfigOrId === 'string')
-                    ? { deviceId: { exact: cameraConfigOrId }, width: { ideal: 1280 }, height: { ideal: 720 } }
-                    : { facingMode: { ideal: cameraConfigOrId.facingMode || 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }
-            };
+            const videoConstraints = (typeof cameraConfigOrId === 'string')
+                ? { deviceId: { exact: cameraConfigOrId }, width: { ideal: 1280 }, height: { ideal: 720 } }
+                : { facingMode: { ideal: cameraConfigOrId.facingMode || 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } };
 
             try {
-                html5QrCode = new Html5Qrcode("qr-reader", { verbose: false });
-                await html5QrCode.start(
-                    cameraConfigOrId,
-                    scanConfig,
-                    async (decodedText) => { await handleDecodedBarcode(decodedText); },
-                    () => {}
-                );
-                setCameraStatus("Kamera Aktif (HD Full-Frame) — Arahkan ke Barcode");
+                nativeMediaStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
+                const videoEl = document.getElementById('nativeBarcodeVideo');
+                const qrReaderEl = document.getElementById('qr-reader');
+                if (qrReaderEl) qrReaderEl.classList.add('hidden');
+                if (!videoEl) return false;
+
+                videoEl.srcObject = nativeMediaStream;
+                videoEl.classList.remove('hidden');
+                await videoEl.play();
+
+                nativeVideoTrack = nativeMediaStream.getVideoTracks()[0] || null;
+                if (nativeVideoTrack && typeof nativeVideoTrack.getCapabilities === 'function') {
+                    const caps = nativeVideoTrack.getCapabilities();
+                    if (caps && caps.focusMode && caps.focusMode.includes('continuous')) {
+                        nativeVideoTrack.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+                    }
+                    if (caps && caps.zoom && caps.zoom.max > 1) {
+                        const zoomEl = document.getElementById('cameraZoomControls');
+                        if (zoomEl) zoomEl.classList.remove('hidden');
+                    }
+                }
+
+                const engineLabel = [nativeBarcodeDetector ? 'Native' : '', hasQuagga ? 'Quagga 1D' : ''].filter(Boolean).join(' + ') || 'Fallback';
+                const resLabel = (videoEl.videoWidth && videoEl.videoHeight) ? `${videoEl.videoWidth}x${videoEl.videoHeight}` : 'HD';
+                setCameraStatus(`Aktif (${engineLabel} ${resLabel}) — Sejajarkan Barcode`);
+
+                const offCanvas = document.createElement('canvas');
+                const offCtx = offCanvas.getContext('2d', { willReadFrequently: true });
+                let tickCount = 0;
+
+                const scanTick = async () => {
+                    if (!nativeMediaStream || isCameraScanLocked) return;
+                    if (isDecodingFrame || videoEl.readyState < 2 || !videoEl.videoWidth) {
+                        nativeScanLoopTimer = setTimeout(scanTick, 120);
+                        return;
+                    }
+                    isDecodingFrame = true;
+                    tickCount++;
+                    try {
+                        // 1. Jalur Cepat: Native BarcodeDetector langsung dari video
+                        if (nativeBarcodeDetector) {
+                            const found = await nativeBarcodeDetector.detect(videoEl);
+                            if (found && found.length > 0 && found[0].rawValue) {
+                                isDecodingFrame = false;
+                                await handleDecodedBarcode(found[0].rawValue);
+                                return;
+                            }
+                        }
+
+                        // 2. Jalur Khusus Barcode 1D: Quagga2 pada potongan area tengah (horizontal strip)
+                        if (hasQuagga && tickCount % 2 === 0) {
+                            const vw = videoEl.videoWidth;
+                            const vh = videoEl.videoHeight;
+                            const cropW = vw;
+                            const cropH = Math.floor(vh * 0.55);
+                            const cropY = Math.floor((vh - cropH) / 2);
+                            const targetW = Math.min(800, cropW);
+                            const targetH = Math.max(120, Math.round((cropH / cropW) * targetW));
+                            offCanvas.width = targetW;
+                            offCanvas.height = targetH;
+                            offCtx.drawImage(videoEl, 0, cropY, cropW, cropH, 0, 0, targetW, targetH);
+
+                            // Coba Native BarcodeDetector pada canvas juga (mengatasi bug detect(video) di sebagian HP)
+                            if (nativeBarcodeDetector) {
+                                const foundC = await nativeBarcodeDetector.detect(offCanvas);
+                                if (foundC && foundC.length > 0 && foundC[0].rawValue) {
+                                    isDecodingFrame = false;
+                                    await handleDecodedBarcode(foundC[0].rawValue);
+                                    return;
+                                }
+                            }
+
+                            const qCode = await decodeCanvasWithQuagga(offCanvas.toDataURL('image/jpeg', 0.85));
+                            if (qCode) {
+                                // Konfirmasi 2x bacaan sama (atau langsung terima jika ada di Master) agar 100% akurat
+                                if (masterSystem[qCode] || qCode === lastQuaggaCode) {
+                                    isDecodingFrame = false;
+                                    await handleDecodedBarcode(qCode);
+                                    return;
+                                } else {
+                                    lastQuaggaCode = qCode;
+                                    lastQuaggaCount = 1;
+                                }
+                            }
+                        }
+                    } catch (e) {}
+                    isDecodingFrame = false;
+                    if (nativeMediaStream && !isCameraScanLocked) {
+                        nativeScanLoopTimer = setTimeout(scanTick, 140);
+                    }
+                };
+                nativeScanLoopTimer = setTimeout(scanTick, 180);
                 return true;
             } catch (err) {
-                console.error("Html5Qrcode start error:", err);
+                console.error("Camera stream error:", err);
                 await stopAndClearCamera();
                 return false;
+            }
+        }
+
+        function triggerBarcodePhotoCapture() {
+            const inp = document.getElementById('hiddenBarcodePhotoInput');
+            if (inp) { inp.value = ''; inp.click(); }
+        }
+
+        async function onBarcodePhotoSelected(e) {
+            const file = e.target.files && e.target.files[0];
+            if (!file) return;
+            setCameraStatus("Membaca barcode dari foto...");
+            try {
+                // 1. Coba Native BarcodeDetector pada gambar
+                const detector = nativeBarcodeDetector || await initNativeBarcodeDetector();
+                if (detector && typeof createImageBitmap === 'function') {
+                    try {
+                        const bmp = await createImageBitmap(file);
+                        const res = await detector.detect(bmp);
+                        if (res && res.length > 0 && res[0].rawValue) {
+                            await handleDecodedBarcode(res[0].rawValue);
+                            return;
+                        }
+                    } catch (e1) {}
+                }
+
+                // 2. Coba Quagga2 pada gambar
+                const dataUrl = await new Promise((resolve, reject) => {
+                    const r = new FileReader();
+                    r.onload = () => resolve(r.result);
+                    r.onerror = reject;
+                    r.readAsDataURL(file);
+                });
+                const qCode = await decodeCanvasWithQuagga(dataUrl);
+                if (qCode) {
+                    await handleDecodedBarcode(qCode);
+                    return;
+                }
+
+                // 3. Coba Html5Qrcode.scanFile sebagai cadangan terakhir
+                if (typeof Html5Qrcode !== 'undefined') {
+                    try {
+                        const tempScanner = new Html5Qrcode("qr-reader", { verbose: false });
+                        const decoded = await tempScanner.scanFile(file, false);
+                        try { await tempScanner.clear(); } catch (e3) {}
+                        if (decoded) {
+                            await handleDecodedBarcode(decoded);
+                            return;
+                        }
+                    } catch (e2) {}
+                }
+
+                setCameraStatus("Barcode tidak terbaca dari foto — coba foto lebih dekat & jelas", true);
+                showToast("Barcode tidak terdeteksi di foto. Pastikan fokus jelas dan garis barcode tidak terpotong.", "warning");
+            } catch (err) {
+                setCameraStatus("Gagal memproses foto barcode", true);
+                showToast("Gagal memproses foto barcode.", "error");
             }
         }
 
@@ -4490,14 +4611,7 @@
                     .catch(() => applyUi(false));
                 return;
             }
-            if (!html5QrCode) return;
-            try {
-                html5QrCode.applyVideoConstraints({ advanced: [{ torch: nextTorch }] })
-                    .then(() => applyUi(true))
-                    .catch(() => applyUi(false));
-            } catch (e) {
-                applyUi(false);
-            }
+            applyUi(false);
         }
 
         async function switchCamera() {
