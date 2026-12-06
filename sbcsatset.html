@@ -545,7 +545,7 @@
                             <span class="flex items-center gap-1"><i class="fa-solid fa-arrow-down-long"></i> TEMPEL (PASTE) DATA MASTER POS DI SINI:</span>
                             <span class="bg-sky-950/80 text-sky-400 px-2 py-0.5 rounded border border-sky-800/60 font-mono text-[9px]">TARGET: SHEET MASTER</span>
                         </div>
-                        <textarea id="pasteMasterInput" rows="4" onpaste="autoProcessPaste(event)" placeholder="Tempel (Paste) baris Tarikan Data POS dari Excel/Sheets di sini...&#10;Contoh:&#10;2000412   BG10-07   16   64K NOTEBOOK_HMX-644&#10;3103648   AG03-06   12   KENMASTER GLUE GUN" class="w-full p-3 bg-[#060a14] border-2 border-sky-500/30 rounded-xl focus:border-sky-400 text-xs font-mono leading-relaxed text-slate-200 placeholder:text-slate-500 outline-none resize-y"></textarea>
+                        <textarea id="pasteMasterInput" rows="4" placeholder="Tempel (Paste) baris Tarikan Data POS dari Excel/Sheets di sini...&#10;Contoh:&#10;2000412   BG10-07   16   64K NOTEBOOK_HMX-644&#10;3103648   AG03-06   12   KENMASTER GLUE GUN" class="w-full p-3 bg-[#060a14] border-2 border-sky-500/30 rounded-xl focus:border-sky-400 text-xs font-mono leading-relaxed text-slate-200 placeholder:text-slate-500 outline-none resize-y"></textarea>
                         <div class="flex items-center justify-end gap-2 pt-1">
                             <button type="button" onclick="document.getElementById('pasteMasterInput').value=''" class="bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold py-2 px-3 rounded-xl text-xs transition-all">
                                 Bersihkan Teks
@@ -936,6 +936,29 @@
                 .replace(/'/g, '&#39;');
         }
 
+        function normalizeCtnList(...inputs) {
+            const seen = new Set();
+            const out = [];
+            for (const inp of inputs) {
+                const arr = Array.isArray(inp) ? inp : [inp];
+                for (const raw of arr) {
+                    if (raw === undefined || raw === null) continue;
+                    const parts = String(raw).split(',');
+                    for (const p of parts) {
+                        const clean = p.trim();
+                        if (!clean || clean === '-') continue;
+                        if (!seen.has(clean)) {
+                            seen.add(clean);
+                            out.push(clean);
+                        }
+                    }
+                }
+            }
+            return out.length > 0 ? out : ['-'];
+        }
+
+        let lastPostWasOpaque = false;
+
         let currentStore = safeGetStorage('sbc_selectedStore', 'XCMG');
         let currentRound = safeGetStorage('sbc_selectedRound', 'P1');
 
@@ -967,7 +990,14 @@
                     body: bodyStr,
                     redirect: 'follow'
                 });
-                if (res && (res.ok || res.type === 'opaque')) return true;
+                if (res && res.ok) {
+                    lastPostWasOpaque = false;
+                    return true;
+                }
+                if (res && res.type === 'opaque') {
+                    lastPostWasOpaque = true;
+                    return true;
+                }
                 return false;
             } catch (err) {
                 try {
@@ -977,7 +1007,11 @@
                         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
                         body: bodyStr
                     });
-                    return !!(resFallback && (resFallback.ok || resFallback.type === 'opaque'));
+                    if (resFallback && (resFallback.ok || resFallback.type === 'opaque')) {
+                        lastPostWasOpaque = (resFallback.type === 'opaque');
+                        return true;
+                    }
+                    return false;
                 } catch (e2) {
                     console.error("postToSpecificUrlAsync failed:", targetUrl, e2);
                     return false;
@@ -1628,73 +1662,46 @@
                 ? `${cleanSkus.length.toLocaleString('id-ID')} SKU${hasEmpty ? ' + baris SKU kosong' : ''}`
                 : 'baris data SKU kosong';
 
-            requestAdminAction('Hapus Massal SKU', `Yakin ingin menghapus ${labelDesc} secara akumulasi dari POS dan Cloud Spreadsheet?`, async () => {
+            requestAdminAction('Hapus Massal SKU', `Yakin ingin menghapus data scan & POS untuk ${labelDesc} pada putaran aktif? (Master & Keepstock bersama tetap aman)`, async () => {
                 showAsyncProgress("Menghapus Banyak SKU", `Memproses ${labelDesc}...`);
+                lastLocalEditAt = Date.now();
 
                 const skuSet = new Set(cleanSkus);
                 cleanSkus.forEach(s => deletedSkus.add(s));
                 saveDeletedSkus();
 
-                // 1. Bersihkan dari masterSystem jika ada
-                let masterChanged = false;
-                cleanSkus.forEach(s => {
-                    if (masterSystem[s]) { delete masterSystem[s]; masterChanged = true; }
-                });
-                if (hasEmpty) {
-                    Object.keys(masterSystem).forEach(k => {
-                        if (!String(k || '').trim()) { delete masterSystem[k]; masterChanged = true; }
-                    });
-                }
-                if (masterChanged) {
-                    rebuildMasterCache();
-                    await localforage.setItem(getStorageKey('masterSystem'), masterSystem);
-                }
-
-                // 2. Bersihkan dari rawScanning
+                // 1. Bersihkan dari rawScanning (putaran aktif saja; Master & Keepstock bersama tetap aman)
                 rawScanning = rawScanning.filter(r => {
                     const s = String(r.sku || '').trim();
                     if (hasEmpty && !s) return false;
                     return !skuSet.has(s);
                 });
 
-                // 3. Bersihkan dari rawScanRecords
+                // 2. Bersihkan dari rawScanRecords
                 rawScanRecords = rawScanRecords.filter(r => {
                     const s = String(r.sku || '').trim();
                     if (hasEmpty && !s) return false;
                     return !skuSet.has(s);
                 });
 
-                // 4. Bersihkan dari keepstock
-                cleanSkus.forEach(s => { if (keepstockMap[s]) delete keepstockMap[s]; });
-                if (hasEmpty) {
-                    Object.keys(keepstockMap).forEach(k => {
-                        if (!String(k || '').trim()) delete keepstockMap[k];
-                    });
-                }
-                keepstockRowsList = keepstockRowsList.filter(r => {
-                    const s = String(r.sku || '').trim();
-                    if (hasEmpty && !s) return false;
-                    return !skuSet.has(s);
-                });
-
-                // 5. Bersihkan dari posData
+                // 3. Bersihkan dari posData
                 posData = posData.filter(p => {
                     const s = String(p.sku || '').trim();
                     if (hasEmpty && !s) return false;
                     return !skuSet.has(s);
                 });
 
-                // 6. Rebuild maps & render
+                // 4. Rebuild maps & render
                 rebuildScanIndexMap();
                 rebuildScanRecordsMap();
                 processToPOS();
                 renderActiveTabUI();
 
-                // 7. Simpan lokal
-                await saveToLocalStorage(true, true);
+                // 5. Simpan lokal tanpa double-schedule push
+                await saveToLocalStorage(false, false, true);
 
-                // 8. Kirim sinyal hapus ke Google Apps Script
-                postToCloudAsync({
+                // 6. Kirim sinyal hapus & sinkronkan satu kali ke Google Apps Script putaran aktif
+                await postToCloudAsync({
                     action: "deleteBatchSku",
                     storeCode: currentStore,
                     skuList: cleanSkus,
@@ -1717,7 +1724,7 @@
         function deletePosItem(sku, globalIdx = -1) {
             const targetSku = cleanSkuValue(sku);
             const labelText = targetSku || '(SKU Kosong / Anomali)';
-            requestAdminAction('Hapus Permanen SKU', `Masukkan password admin untuk menghapus seluruh data scan, master, & keepstock SKU ${labelText} dari POS & Cloud.`, async () => {
+            requestAdminAction('Hapus SKU dari POS', `Masukkan password admin untuk menghapus data scan & POS SKU ${labelText} pada putaran aktif (Master & Keepstock bersama tetap aman).`, async () => {
                 lastLocalEditAt = Date.now();
                 // 1. Daftarkan ke deletedSkus agar tidak dipulihkan saat auto-polling cloud
                 if (targetSku) deletedSkus.add(targetSku);
@@ -1726,22 +1733,7 @@
                     rawScanning.splice(globalIdx, 1);
                 }
 
-                // 2. Hapus dari masterSystem jika terdaftar di Master POS
-                let masterChanged = false;
-                if (targetSku && masterSystem[targetSku]) {
-                    delete masterSystem[targetSku];
-                    masterChanged = true;
-                } else if (!targetSku) {
-                    Object.keys(masterSystem).forEach(k => {
-                        if (!String(k || '').trim()) { delete masterSystem[k]; masterChanged = true; }
-                    });
-                }
-                if (masterChanged) {
-                    rebuildMasterCache();
-                    await localforage.setItem(getStorageKey('masterSystem'), masterSystem);
-                }
-
-                // 3. Hapus dari akumulasi scan
+                // 2. Hapus dari akumulasi scan & riwayat rinci (putaran aktif saja)
                 if (targetSku && scanIndexMap.has(targetSku)) {
                     const idx = scanIndexMap.get(targetSku);
                     rawScanning.splice(idx, 1);
@@ -1754,35 +1746,24 @@
                     rawScanRecords = rawScanRecords.filter(r => String(r.sku || '').trim() !== '');
                 }
 
-                // 4. Hapus dari keepstock jika ada
-                if (targetSku && keepstockMap[targetSku]) delete keepstockMap[targetSku];
-                if (targetSku) {
-                    keepstockRowsList = keepstockRowsList.filter(r => String(r.sku || '').trim() !== targetSku);
-                } else {
-                    Object.keys(keepstockMap).forEach(k => {
-                        if (!String(k || '').trim()) delete keepstockMap[k];
-                    });
-                    keepstockRowsList = keepstockRowsList.filter(r => String(r.sku || '').trim() !== '');
-                }
-
-                // 5. Hapus dari posData
+                // 3. Hapus dari posData
                 if (targetSku) {
                     posData = posData.filter(p => String(p.sku || '').trim() !== targetSku);
                 } else {
                     posData = posData.filter(p => String(p.sku || '').trim() !== '');
                 }
 
-                // 6. Rebuild mapping & render UI
+                // 4. Rebuild mapping & render UI
                 rebuildScanIndexMap();
                 rebuildScanRecordsMap();
                 processToPOS();
                 renderActiveTabUI();
 
-                // 7. Simpan lokal secepatnya
-                await saveToLocalStorage(true, true);
+                // 5. Simpan lokal tanpa double-schedule push
+                await saveToLocalStorage(false, false, true);
 
-                // 8. Kirim perintah hapus langsung ke Cloud Google Spreadsheet
-                postToCloudAsync({
+                // 6. Kirim perintah hapus langsung ke Cloud putaran aktif lalu sync satu kali
+                await postToCloudAsync({
                     action: "deleteSku",
                     storeCode: currentStore,
                     sku: targetSku,
@@ -2087,7 +2068,7 @@
             }, 15000);
         });
 
-        async function saveToLocalStorage(immediatePush = false, includeMaster = false) {
+        async function saveToLocalStorage(immediatePush = false, includeMaster = false, skipCloudPush = false) {
             if (!currentStore) return;
             try {
                 const tasks = [
@@ -2103,8 +2084,10 @@
                 await Promise.all(tasks);
             } catch (err) { console.error("LocalForage error:", err); }
 
-            if (syncTimeout) clearTimeout(syncTimeout);
-            syncTimeout = setTimeout(() => { uploadAllDataToCloud(); }, immediatePush ? 350 : 1000);
+            if (syncTimeout) { clearTimeout(syncTimeout); syncTimeout = null; }
+            if (!skipCloudPush) {
+                syncTimeout = setTimeout(() => { uploadAllDataToCloud(); }, immediatePush ? 350 : 1000);
+            }
         }
 
         async function postToCloudAsync(payloadData) {
@@ -2161,6 +2144,7 @@
         }
 
         async function uploadAllDataToCloud() {
+            if (syncTimeout) { clearTimeout(syncTimeout); syncTimeout = null; }
             if (currentRound === 'P2' && !hasInitialCloudSync && lastLocalEditAt === 0) {
                 return;
             }
@@ -2175,9 +2159,18 @@
                 const success = await postToCloudAsync(payloadData);
                 if (reqSessionId !== activeSyncSessionId) return;
                 if (success) {
-                    if (logsToSend.length > 0) pendingLogQueue = pendingLogQueue.slice(logsToSend.length);
-                    if (icon) icon.className = "fa-solid fa-cloud-check text-emerald-400";
-                    if (label) label.innerText = "Live Sync";
+                    if (!lastPostWasOpaque && logsToSend.length > 0) {
+                        pendingLogQueue = pendingLogQueue.slice(logsToSend.length);
+                    } else if (pendingLogQueue.length > 200) {
+                        pendingLogQueue = pendingLogQueue.slice(-100);
+                    }
+                    if (lastPostWasOpaque) {
+                        if (icon) icon.className = "fa-solid fa-cloud-arrow-up text-amber-400";
+                        if (label) label.innerText = "Terkirim (Cek)";
+                    } else {
+                        if (icon) icon.className = "fa-solid fa-cloud-check text-emerald-400";
+                        if (label) label.innerText = "Live Sync";
+                    }
                 } else {
                     if (icon) icon.className = "fa-solid fa-triangle-exclamation text-rose-400";
                     if (label) label.innerText = "Offline / Retry";
@@ -2390,18 +2383,18 @@
                         const sku = String(row.sku || '').trim();
                         if (!sku || deletedSkus.has(sku)) continue;
                         const qty = Number(row.qty) || 0;
-                        const ctn = String(row.ctn || '-').trim();
+                        const rowCtns = normalizeCtnList(row.ctn);
                         if (sku && qty > 0) {
                             if (kMap[sku]) {
                                 kMap[sku].qty += qty;
-                                if (ctn && ctn !== '-' && !kMap[sku].ctns.includes(ctn)) kMap[sku].ctns.push(ctn);
+                                kMap[sku].ctns = normalizeCtnList(kMap[sku].ctns, rowCtns);
                             } else {
-                                kMap[sku] = { qty: qty, ctns: ctn && ctn !== '-' ? [ctn] : ['-'] };
+                                kMap[sku] = { qty: qty, ctns: rowCtns };
                             }
                         }
                     }
                     
-                    // SMART MERGE KEEPSTOCK (Hormati edit manual admin agar tidak tertimpa balik)
+                    // SMART MERGE KEEPSTOCK (Hormati edit manual admin & bersihkan duplikat nomor karton)
                     const ksKeys = Object.keys(kMap);
                     for (let i = 0; i < ksKeys.length; i++) {
                         const sku = ksKeys[i];
@@ -2409,9 +2402,7 @@
                         if (keepstockMap[sku]) {
                             if (!showNotice && keepstockMap[sku].manualEdited) continue;
                             keepstockMap[sku].qty = showNotice ? kMap[sku].qty : Math.max(keepstockMap[sku].qty, kMap[sku].qty);
-                            kMap[sku].ctns.forEach(c => {
-                                if (c !== '-' && !keepstockMap[sku].ctns.includes(c)) keepstockMap[sku].ctns.push(c);
-                            });
+                            keepstockMap[sku].ctns = normalizeCtnList(keepstockMap[sku].ctns, kMap[sku].ctns);
                         } else {
                             keepstockMap[sku] = kMap[sku];
                         }
@@ -2419,6 +2410,7 @@
                     
                     keepstockRowsList = [];
                     Object.keys(keepstockMap).forEach(sku => {
+                       keepstockMap[sku].ctns = normalizeCtnList(keepstockMap[sku].ctns);
                        keepstockRowsList.push({ ctn: keepstockMap[sku].ctns.join(', '), sku: sku, qty: keepstockMap[sku].qty, desc: masterSystem[sku]?.desc || 'DESKRIPSI TIDAK TERDAFTAR' });
                     });
                 }
@@ -2764,6 +2756,14 @@
             const lockedSkus = getLockedSkus();
             const newKeepstockMap = {};
             const newKeepstockRows = [];
+            lockedSkus.forEach(lSku => {
+                if (keepstockMap[lSku] && Number(keepstockMap[lSku].qty) > 0) {
+                    const cleanCtns = normalizeCtnList(keepstockMap[lSku].ctns);
+                    newKeepstockMap[lSku] = { qty: Number(keepstockMap[lSku].qty) || 0, ctns: cleanCtns };
+                    const mLocked = masterSystem[lSku] || {};
+                    newKeepstockRows.push({ ctn: cleanCtns.join(', '), sku: lSku, qty: newKeepstockMap[lSku].qty, desc: mLocked.desc || 'DESKRIPSI TIDAK TERDAFTAR' });
+                }
+            });
             let validRows = 0, totalUnits = 0;
             const headerKeywords = new Set(['NO', 'NO CTN', 'NO_CTN', 'CTN', 'KARTON', 'SKU', 'QTY', 'JUMLAH', 'DESKRIPSI']);
 
@@ -3651,11 +3651,11 @@
                 doneScSkus.add(sku);
             }
 
-            // Simpan ke storage dan kirim sinyal ke cloud
+            // Simpan ke storage lokal dan kirim satu kali ke cloud
             lastLocalEditAt = Date.now();
             saveTempCheckInputs();
             saveDoneScSkus();
-            saveToLocalStorage(true, false);
+            saveToLocalStorage(false, false, true);
             uploadAllDataToCloud();
 
             recordActivity('DONE_SC_BATCH', `${itemsToProcess.length} SKU`, `Batch DONE SC ${itemsToProcess.length} data dari ABM CHECK`, inspector);
@@ -3757,8 +3757,8 @@
                 updatedAt: new Date().toISOString()
             });
 
-            // 3. Simpan menyeluruh ke localforage dan antrekan push cloud
-            saveToLocalStorage(true, false);
+            // 3. Simpan ke localforage dan kirim satu kali ke cloud
+            saveToLocalStorage(false, false, true);
             uploadAllDataToCloud();
 
             // Otomatis pindah ke tab Step 3 (POS) dan sorot SKU ini
@@ -4153,7 +4153,22 @@
         function onSearchPosInput() { if (searchDebounceTimer) clearTimeout(searchDebounceTimer); searchDebounceTimer = setTimeout(() => { posSearchQuery = document.getElementById('searchPosInput') ? document.getElementById('searchPosInput').value.trim().toLowerCase() : ''; posPage = 1; renderPOSCards(); }, 120); }
         function changePosPage(delta) { posPage = Math.max(1, posPage + delta); renderPOSCards(); }
         function onSearchUntallyInput() { if (searchDebounceTimer) clearTimeout(searchDebounceTimer); searchDebounceTimer = setTimeout(() => { untallySearchQuery = document.getElementById('searchUntallyInput') ? document.getElementById('searchUntallyInput').value.trim().toLowerCase() : ''; untallyPage = 1; renderUntallyCards(); }, 120); }
-        function printUntallyReport() { isPrintingUntally = true; renderUntallyCards(); setTimeout(() => { window.print(); isPrintingUntally = false; renderUntallyCards(); }, 150); }
+        function printUntallyReport() {
+            isPrintingUntally = true;
+            renderUntallyCards();
+            let restored = false;
+            const restoreAfterPrint = () => {
+                if (restored) return;
+                restored = true;
+                isPrintingUntally = false;
+                renderUntallyCards();
+            };
+            window.addEventListener('afterprint', restoreAfterPrint, { once: true });
+            setTimeout(() => {
+                window.print();
+                setTimeout(restoreAfterPrint, 1500);
+            }, 150);
+        }
         
         async function normalizeExtraKeepstockNow() {
             rebuildScanRecordsMap(); let correctedCount = 0;
@@ -4187,9 +4202,15 @@
                 else showToast("Kamera tidak ditemukan pada perangkat ini.", "error");
             }).catch(err => { showToast("Izin kamera ditolak atau tidak tersedia.", "error"); });
         }
+        let isCameraScanLocked = false;
         function startCameraStream(cameraId) {
-            if (html5QrCode) { try { html5QrCode.stop(); } catch (e) {} } isTorchOn = false; html5QrCode = new Html5Qrcode("qr-reader");
+            if (html5QrCode) { try { html5QrCode.stop(); } catch (e) {} }
+            isTorchOn = false;
+            isCameraScanLocked = false;
+            html5QrCode = new Html5Qrcode("qr-reader");
             html5QrCode.start(cameraId, { fps: 20, qrbox: { width: 300, height: 150 } }, (decodedText) => {
+                if (isCameraScanLocked) return;
+                isCameraScanLocked = true;
                 if (currentTargetField === 'RAK') { document.getElementById('inputRack').value = decodedText.toUpperCase(); closeCameraScanner(); document.getElementById('inputSKU').focus(); }
                 else { document.getElementById('inputSKU').value = decodedText; lookupSkuSystemInfo(); closeCameraScanner(); document.getElementById('scanForm').requestSubmit(); }
             }).catch(err => console.error(err));
@@ -4388,7 +4409,7 @@
         function showMoreScanHistory() { scanVisibleLimit += 50; renderScanHistory(); }
         function renderScanHistory() { renderImportedFilesStrip(); const list = document.getElementById('listScanHistory'); if (!list) return; if (rawScanning.length === 0) rawScanRecords = []; const targetSourceList = (scanViewMode === 'raw' && rawScanRecords.length > 0) ? rawScanRecords : rawScanning; const scanCountEl = document.getElementById('lblScanCount'); if (scanCountEl) scanCountEl.innerText = (scanViewMode === 'raw') ? `${rawScanRecords.length.toLocaleString('id-ID')} Baris` : `${rawScanning.length.toLocaleString('id-ID')} SKU`; if (targetSourceList.length === 0) { list.innerHTML = `<p class="text-center py-8 text-xs text-slate-500 italic">Belum ada item dipindai.</p>`; updateProgressDashboard(); return; } const htmlBuffer = []; let matchedCount = 0; for (let idx = 0; idx < targetSourceList.length; idx++) { const item = targetSourceList[idx]; const master = masterSystem[item.sku] || {}; const desc = master.desc || 'DESKRIPSI TIDAK TERDAFTAR'; if (scanSearchQuery) { const matchSku = item.sku.toLowerCase().includes(scanSearchQuery); const matchRack = (item.rack || '').toLowerCase().includes(scanSearchQuery); const matchDesc = desc.toLowerCase().includes(scanSearchQuery); if (!matchSku && !matchRack && !matchDesc) continue; } matchedCount++; if (matchedCount > scanVisibleLimit) continue; const sysQty = master.sys !== undefined ? master.sys : 0; const ks = keepstockMap[item.sku]; const ksQty = ks ? (Number(ks.qty) || 0) : 0; const scanQty = Number(item.inputScanQty !== undefined ? item.inputScanQty : item.qty) || 0; const totalFisikSku = (scanViewMode === 'accumulate') ? calculateTotalFisik(scanQty, ksQty) : scanQty; const ksBadge = ksQty > 0 ? `<span class="text-[9px] bg-amber-500/20 text-amber-300 px-1.5 py-0.5 rounded font-bold border border-amber-500/30">Keepstock: +${ksQty}</span>` : ''; htmlBuffer.push(`<div class="bg-[#080d1a] p-3 rounded-xl border border-slate-800/80 space-y-1.5"><div class="flex items-center justify-between"><div class="flex items-center gap-2 flex-wrap"><span class="font-bold text-sky-400 font-mono text-xs">${item.sku}</span><span class="text-[10px] bg-slate-800 text-amber-300 px-1.5 py-0.5 rounded font-bold max-w-[120px] truncate" title="${item.rack}">${item.rack}</span>${ksBadge}</div><div class="flex items-center gap-2"><span class="text-[11px] font-bold text-slate-200 bg-slate-800/90 px-2 py-0.5 rounded border border-slate-700">Input Scan: ${scanQty}</span><span class="text-xs font-black text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">Total Fisik: ${totalFisikSku}</span><button type="button" onclick="deleteScanLog(${idx})" class="text-rose-400 hover:text-rose-300 p-1.5 cursor-pointer z-10 active:scale-90 transition-transform" title="Hapus scan ini"><i class="fa-solid fa-trash-can text-xs pointer-events-none"></i></button></div></div><div class="flex items-center justify-between text-[10px] text-slate-400 border-t border-slate-900/80 pt-1"><span class="truncate max-w-[200px]" title="${escapeHtml(desc)}">${escapeHtml(desc)}</span><span class="text-sky-400 font-semibold">SYS: ${sysQty}</span></div></div>`); } if (matchedCount === 0) { htmlBuffer.push(`<p class="text-center py-8 text-xs text-slate-500 italic">Tidak ada riwayat scan yang cocok.</p>`); } else if (matchedCount > scanVisibleLimit) { const remaining = matchedCount - scanVisibleLimit; htmlBuffer.push(`<button type="button" onclick="showMoreScanHistory()" class="w-full py-2.5 bg-slate-900 hover:bg-slate-800 text-sky-400 font-bold text-xs rounded-xl border border-slate-800 transition-all">Tampilkan Lebih Banyak (+${Math.min(50, remaining)} dari ${remaining.toLocaleString('id-ID')} lainnya)</button>`); } list.innerHTML = htmlBuffer.join(''); updateProgressDashboard(); }
         function deleteScanLog(index) {
-            if (scanViewMode === 'raw') {
+            if (scanViewMode === 'raw' && rawScanRecords.length > 0) {
                 const targetRecord = rawScanRecords[index];
                 if (!targetRecord) return;
                 const targetSku = String(targetRecord.sku || '').trim();
@@ -4474,7 +4495,33 @@
                 });
             }
         }
-        function clearScanLogs() { if (rawScanning.length === 0 && rawScanRecords.length === 0) return; requestAdminAction('Hapus Semua Riwayat Scan', `Masukkan password admin untuk MENGHAPUS SEMUA riwayat scan cabang ${currentStore} (${currentRound === 'P2' ? 'Putaran 2' : 'Putaran 1'}):`, () => { recordActivity('RESET_SCAN', 'SEMUA_SCAN', `Pengosongan riwayat scan cabang ${currentStore}`, 'ADMIN'); rawScanning = []; rawScanRecords = []; posData = []; doneScSkus.clear(); saveDoneScSkus(); lockedTallySkus.clear(); saveLockedTallySkus(); importedScanFiles = []; saveImportedScanFiles(); rebuildScanRecordsMap(); rebuildScanIndexMap(); processToPOS(); renderActiveTabUI(); saveToLocalStorage(true, false); postToCloudAsync({ action: "clearScanData", storeCode: currentStore }); showToast('Seluruh riwayat scan telah dibersihkan.', 'warning'); }); }
+        function clearScanLogs() {
+            if (rawScanning.length === 0 && rawScanRecords.length === 0) return;
+            requestAdminAction('Hapus Semua Riwayat Scan', `Masukkan password admin untuk MENGHAPUS SEMUA riwayat scan cabang ${currentStore} (${currentRound === 'P2' ? 'Putaran 2' : 'Putaran 1'}):`, async () => {
+                recordActivity('RESET_SCAN', 'SEMUA_SCAN', `Pengosongan riwayat scan cabang ${currentStore}`, 'ADMIN');
+                rawScanning = [];
+                rawScanRecords = [];
+                posData = [];
+                tempCheckInputs = {};
+                saveTempCheckInputs();
+                deletedSkus.clear();
+                saveDeletedSkus();
+                doneScSkus.clear();
+                saveDoneScSkus();
+                lockedTallySkus.clear();
+                saveLockedTallySkus();
+                importedScanFiles = [];
+                saveImportedScanFiles();
+                selectedPosSkus.clear();
+                rebuildScanRecordsMap();
+                rebuildScanIndexMap();
+                processToPOS();
+                renderActiveTabUI();
+                await saveToLocalStorage(false, false, true);
+                postToCloudAsync({ action: "clearScanData", storeCode: currentStore });
+                showToast('Seluruh riwayat scan & ketikan sementara telah dibersihkan.', 'warning');
+            });
+        }
         
         let pendingImportFile = null;
         let pendingImportHash = "";
