@@ -837,37 +837,39 @@
         <!-- VIEW SECTION 4: UNTALLY MANAGEMENT -->
         <section id="step4Container" class="tab-content hidden space-y-4">
             <div id="printAreaUNTALLY" class="bg-[#0f172a] p-5 rounded-2xl border border-slate-800/80 space-y-4">
-                <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 no-print">
+                <div class="flex flex-col xl:flex-row xl:items-center justify-between gap-2.5 no-print">
                     <h3 class="text-sm font-bold text-white flex items-center gap-2">
                         <i class="fa-solid fa-triangle-exclamation text-rose-400"></i> Step 4: Tabel UNTALLY (<span id="lblUntallyTotal">0</span>)
                     </h3>
                     
                     <!-- GLOBAL HEADER CHECK/VERIFY INPUTS -->
-                    <div class="flex items-center gap-2 bg-slate-900/60 p-1.5 rounded-xl border border-slate-700/80">
-                        <select id="globalCheckInspector" class="bg-[#050914] text-emerald-400 font-bold text-xs border border-emerald-500/50 rounded-lg px-2 py-1.5 outline-none focus:border-emerald-400">
+                    <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 bg-slate-900/60 p-2 rounded-xl border border-slate-700/80 w-full xl:w-auto">
+                        <select id="globalCheckInspector" class="w-full sm:w-auto bg-[#050914] text-emerald-400 font-bold text-xs border border-emerald-500/50 rounded-lg px-2.5 py-2 sm:py-1.5 outline-none focus:border-emerald-400">
                             <option value="" disabled selected>Pilih Petugas Verifikasi...</option>
                         </select>
-                        <button type="button" onclick="processGlobalCheckSubmit()" class="bg-sky-500 hover:bg-sky-400 text-slate-950 font-black text-xs px-3.5 py-1.5 rounded-lg flex items-center gap-1.5 shadow-md active:scale-95 transition-all">
-                            <i class="fa-solid fa-floppy-disk"></i> Simpan
-                        </button>
-                        <button type="button" onclick="batchFinalizeDoneSc()" class="bg-teal-500 hover:bg-teal-400 text-slate-950 font-black text-xs px-3.5 py-1.5 rounded-lg flex items-center gap-1.5 shadow-md shadow-teal-500/25 active:scale-95 transition-all uppercase tracking-wider" title="Satu tombol DONE SC: Proses semua data yang ada di ABM CHECK dan pindah ke POS">
-                            <i class="fa-solid fa-circle-check"></i> DONE SC
-                        </button>
+                        <div class="grid grid-cols-2 sm:flex items-center gap-2">
+                            <button type="button" onclick="processGlobalCheckSubmit()" class="bg-sky-500 hover:bg-sky-400 text-slate-950 font-black text-xs px-3.5 py-2 sm:py-1.5 rounded-lg flex items-center justify-center gap-1.5 shadow-md active:scale-95 transition-all">
+                                <i class="fa-solid fa-floppy-disk"></i> Simpan
+                            </button>
+                            <button type="button" onclick="batchFinalizeDoneSc()" class="bg-teal-500 hover:bg-teal-400 text-slate-950 font-black text-xs px-3.5 py-2 sm:py-1.5 rounded-lg flex items-center justify-center gap-1.5 shadow-md shadow-teal-500/25 active:scale-95 transition-all uppercase tracking-wider" title="Satu tombol DONE SC: Proses semua data yang ada di ABM CHECK dan pindah ke POS">
+                                <i class="fa-solid fa-circle-check"></i> DONE SC
+                            </button>
+                        </div>
                     </div>
 
-                    <div class="flex flex-wrap items-center gap-2">
-                        <div class="relative w-48 sm:w-56">
+                    <div class="flex flex-wrap items-center gap-2 w-full xl:w-auto">
+                        <div class="relative flex-1 min-w-[180px] sm:flex-none sm:w-56">
                             <i class="fa-solid fa-magnifying-glass absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-500 text-[11px]"></i>
-                            <input type="text" id="searchUntallyInput" oninput="onSearchUntallyInput()" placeholder="Cari SKU / Rak Untally..." class="w-full pl-7 pr-2.5 py-1.5 bg-[#080d1a] border border-slate-800 rounded-xl focus:border-sky-500 text-xs text-slate-200 outline-none">
+                            <input type="text" id="searchUntallyInput" oninput="onSearchUntallyInput()" placeholder="Cari SKU / Rak Untally..." class="w-full pl-7 pr-2.5 py-2 sm:py-1.5 bg-[#080d1a] border border-slate-800 rounded-xl focus:border-sky-500 text-xs text-slate-200 outline-none">
                         </div>
-                        <button id="btnDownloadVerifyABM" onclick="downloadVerifyABMToExcel()" disabled class="bg-slate-800 text-slate-500 text-xs px-3 py-1.5 rounded-xl border border-slate-700/80 font-bold transition-all">
+                        <button id="btnDownloadVerifyABM" onclick="downloadVerifyABMToExcel()" disabled class="bg-slate-800 text-slate-500 text-xs px-3 py-2 sm:py-1.5 rounded-xl border border-slate-700/80 font-bold transition-all">
                             <i class="fa-solid fa-download"></i> ABM
                         </button>
-                        <button type="button" onclick="recoverMissingChecksNow()" class="bg-indigo-500/20 hover:bg-indigo-500 hover:text-slate-950 text-indigo-300 text-xs px-3 py-1.5 rounded-xl border border-indigo-500/40 font-bold transition-all flex items-center gap-1.5" title="Pulihkan data Check 1 / Verify MP / ABM CHECK dari Cloud & Log Aktivitas">
-                            <i class="fa-solid fa-clock-rotate-left"></i> Pulihkan Check
+                        <button type="button" onclick="recoverMissingChecksNow()" class="bg-indigo-500/20 hover:bg-indigo-500 hover:text-slate-950 text-indigo-300 text-xs px-3 py-2 sm:py-1.5 rounded-xl border border-indigo-500/40 font-bold transition-all flex items-center gap-1.5" title="Pulihkan data Check 1 / Verify MP / ABM CHECK dari Cloud & Log Aktivitas">
+                            <i class="fa-solid fa-clock-rotate-left"></i> <span class="hidden sm:inline">Pulihkan Check</span><span class="sm:hidden">Pulihkan</span>
                         </button>
-                        <button onclick="printUntallyReport()" class="bg-slate-800 hover:bg-slate-700 text-amber-400 text-xs px-3 py-1.5 rounded-xl border border-slate-700/80 font-bold transition-all">
-                            <i class="fa-solid fa-print"></i> Print Semua
+                        <button onclick="printUntallyReport()" class="bg-slate-800 hover:bg-slate-700 text-amber-400 text-xs px-3 py-2 sm:py-1.5 rounded-xl border border-slate-700/80 font-bold transition-all">
+                            <i class="fa-solid fa-print"></i> <span class="hidden sm:inline">Print Semua</span><span class="sm:hidden">Print</span>
                         </button>
                     </div>
                 </div>
@@ -3600,8 +3602,28 @@
         }
 
         // =========================================================================
-        // STEP 4: UNTALLY RENDERING
+        // STEP 4: UNTALLY RENDERING (RESPONSIVE: KARTU MOBILE + TABEL DESKTOP)
         // =========================================================================
+        function isMobileUntallyView() {
+            return !isPrintingUntally && typeof window !== 'undefined' && window.innerWidth < 768;
+        }
+
+        let lastUntallyMobileState = isMobileUntallyView();
+        if (typeof window !== 'undefined' && !window.__untallyResizeBound) {
+            window.__untallyResizeBound = true;
+            let untallyResizeTimer = null;
+            window.addEventListener('resize', () => {
+                if (untallyResizeTimer) clearTimeout(untallyResizeTimer);
+                untallyResizeTimer = setTimeout(() => {
+                    const nowMobile = isMobileUntallyView();
+                    if (nowMobile !== lastUntallyMobileState) {
+                        lastUntallyMobileState = nowMobile;
+                        if (activeTabId === 'step4Container') renderUntallyCards();
+                    }
+                }, 150);
+            });
+        }
+
         function renderUntallyCards() {
             const list = document.getElementById('listUntallyCard');
             if (!list) return;
@@ -3686,87 +3708,177 @@
             let buttonsHtml = '';
             if (rackPrefixArray.length > 0 && !isPrintingUntally) {
                 const btnList = rackPrefixArray.map(prefix => {
-                    if (prefix === activeRackFilter) return `<button type="button" onclick="clearUntallyRackFilter()" class="bg-amber-400 text-slate-950 text-[10px] px-2.5 py-1 rounded-lg border border-amber-400 transition-all font-bold shadow-md">${prefix}</button>`;
-                    return `<button type="button" onclick="setUntallyRackFilter('${escapeJsAttr(prefix)}')" class="bg-amber-500/20 hover:bg-amber-400 hover:text-slate-950 text-amber-300 text-[10px] px-2.5 py-1 rounded-lg border border-amber-500/30 transition-all font-bold">${prefix}</button>`;
+                    if (prefix === activeRackFilter) return `<button type="button" onclick="clearUntallyRackFilter()" class="shrink-0 bg-amber-400 text-slate-950 text-[10px] px-2.5 py-1 rounded-lg border border-amber-400 transition-all font-bold shadow-md">${escapeHtml(prefix)}</button>`;
+                    return `<button type="button" onclick="setUntallyRackFilter('${escapeJsAttr(prefix)}')" class="shrink-0 bg-amber-500/20 hover:bg-amber-400 hover:text-slate-950 text-amber-300 text-[10px] px-2.5 py-1 rounded-lg border border-amber-500/30 transition-all font-bold">${escapeHtml(prefix)}</button>`;
                 }).join('');
-                const clearBtn = activeRackFilter ? `<button type="button" onclick="clearUntallyRackFilter()" class="bg-rose-500/20 hover:bg-rose-500 hover:text-white text-rose-300 text-[10px] px-2.5 py-1 rounded-lg border border-rose-500/30 transition-all font-bold ml-2 flex items-center gap-1"><i class="fa-solid fa-xmark"></i> Clear</button>` : '';
-                buttonsHtml = `<div class="flex flex-wrap items-center gap-2 mb-3 no-print"><span class="text-[11px] font-bold text-amber-300"><i class="fa-solid fa-filter"></i> Filter Rak Scanning:</span>${btnList}${clearBtn}</div>`;
+                const clearBtn = activeRackFilter ? `<button type="button" onclick="clearUntallyRackFilter()" class="shrink-0 bg-rose-500/20 hover:bg-rose-500 hover:text-white text-rose-300 text-[10px] px-2.5 py-1 rounded-lg border border-rose-500/30 transition-all font-bold flex items-center gap-1"><i class="fa-solid fa-xmark"></i> Clear</button>` : '';
+                buttonsHtml = `<div class="flex flex-nowrap md:flex-wrap items-center gap-1.5 md:gap-2 overflow-x-auto pb-1.5 mb-2 no-print"><span class="shrink-0 text-[11px] font-bold text-amber-300"><i class="fa-solid fa-filter"></i> Rak:</span>${btnList}${clearBtn}</div>`;
             }
 
-            const htmlBuffer = [
-                buttonsHtml,
-                `<div class="overflow-x-auto">
-                    <table class="w-full text-left border-collapse text-xs">
-                        <thead>
-                            <tr class="bg-slate-900 text-slate-300 border border-slate-800">
-                                <th class="p-2 border border-slate-800 text-center w-8">No</th>
-                                <th class="p-2 border border-slate-800 text-center w-16">Rak Tarikan Data</th>
-                                <th class="p-2 border border-slate-800 text-center w-16">Rak Scanning</th>
-                                <th class="p-2 border border-slate-800 w-24">SKU</th>
-                                <th class="p-2 border border-slate-800">Deskripsi Barang</th>
-                                <th class="p-2 border border-slate-800 text-center w-10">Sys</th>
-                                <th class="p-2 border border-slate-800 text-center w-12">Fisik Scan</th>
-                                <th class="p-2 border border-slate-800 text-center w-14">Keepstock</th>
-                                <th class="p-2 border border-slate-800 text-center w-10">= Total</th>
-                                <th class="p-2 border border-slate-800 text-center w-12">Selisih</th>
-                                <th class="p-2 border border-slate-800 text-center min-w-[90px]">Check 1</th>
-                                <th class="p-2 border border-slate-800 text-center min-w-[125px]">Verify MP</th>
-                                <th class="p-2 border border-slate-800 text-center min-w-[125px]">ABM CHECK</th>
-                                <th class="p-2 border border-slate-800 text-center min-w-[115px]">
-                                    <button type="button" onclick="batchFinalizeDoneSc()" class="bg-teal-500 hover:bg-teal-400 text-slate-950 font-black text-[10px] px-2.5 py-1 rounded-lg flex items-center justify-center gap-1 shadow-md uppercase tracking-wider mx-auto" title="DONE SC semua data ABM CHECK">
-                                        <i class="fa-solid fa-circle-check text-xs"></i> DONE SC
+            const useMobileCards = isMobileUntallyView();
+            lastUntallyMobileState = useMobileCards;
+            const htmlBuffer = [buttonsHtml];
+
+            if (useMobileCards) {
+                htmlBuffer.push(`<div class="space-y-3">`);
+                for (let index = startIdx; index < endIdx; index++) {
+                    const item = filtered[index];
+                    const globalIndex = item.globalIndex;
+                    const difText = item.dif > 0 ? `+${item.dif}` : `${item.dif}`;
+                    const hasAbm = (item.check3 !== null) || (tempCheckInputs[`chk_3_${item.sku}`] !== undefined && tempCheckInputs[`chk_3_${item.sku}`] !== '');
+                    const prevQty2 = (item.check1 && item.check1.qty !== undefined) ? item.check1.qty : item.fisikScan;
+                    const prevQty3 = (item.check2 && item.check2.qty !== undefined) ? item.check2.qty : prevQty2;
+
+                    htmlBuffer.push(`
+                        <div class="bg-[#080d1a] rounded-2xl border border-slate-800/90 p-3.5 space-y-2.5 shadow-md">
+                            <div class="flex items-center justify-between gap-2">
+                                <div class="flex items-center gap-2 min-w-0">
+                                    <span class="text-[10px] font-bold bg-slate-800 text-slate-300 px-2 py-0.5 rounded-md shrink-0">#${index + 1}</span>
+                                    <button type="button" onclick="secureEditData('${escapeJsAttr(item.sku)}', 'sku')" class="font-mono text-sky-400 font-black text-sm truncate flex items-center gap-1 active:opacity-75" title="Edit SKU">
+                                        ${escapeHtml(item.sku)} <i class="fa-solid fa-pencil text-[10px] text-sky-500/60"></i>
                                     </button>
-                                </th>
-                            </tr>
-                        </thead>
-                        <tbody>`
-            ];
+                                </div>
+                                <span class="text-xs font-black px-2.5 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/40 shrink-0">
+                                    Selisih: ${difText}
+                                </span>
+                            </div>
 
-            for (let index = startIdx; index < endIdx; index++) {
-                const item = filtered[index];
-                const globalIndex = item.globalIndex;
-
-                htmlBuffer.push(`
-                    <tr class="border border-slate-800 hover:bg-slate-900/50">
-                        <td class="p-2 border border-slate-800 text-center text-slate-400">${index + 1}</td>
-                        <td class="p-2 border border-slate-800 text-center font-bold text-slate-300 cursor-pointer hover:bg-slate-700" onclick="secureEditData('${escapeJsAttr(item.sku)}', 'rackMaster')" title="Edit Rak Tarikan">
-                            ${item.rackMaster || '-'} <i class="fa-solid fa-pencil text-[9px] text-slate-500 ml-1 no-print"></i>
-                        </td>
-                        <td class="p-2 border border-slate-800 text-center font-bold text-amber-300 cursor-pointer hover:bg-slate-700" onclick="secureEditData('${escapeJsAttr(item.sku)}', 'rackScan')" title="Edit Rak Scanning">
-                            ${item.rackScan || '-'} <i class="fa-solid fa-pencil text-[9px] text-amber-500/50 ml-1 no-print"></i>
-                        </td>
-                        <td class="p-2 border border-slate-800 font-mono text-sky-400 font-bold cursor-pointer hover:bg-slate-700" onclick="secureEditData('${escapeJsAttr(item.sku)}', 'sku')" title="Edit SKU">
-                            ${item.sku} <i class="fa-solid fa-pencil text-[9px] text-sky-500/50 ml-1 no-print"></i>
-                        </td>
-                        <td class="p-2 border border-slate-800 text-slate-200 truncate max-w-[160px] md:max-w-[240px] xl:max-w-[320px] uppercase font-medium" title="${escapeHtml(item.desc)}">${escapeHtml(item.desc)}</td>
-                        <td class="p-2 border border-slate-800 text-center text-sky-300">${item.sys}</td>
-                        <td class="p-2 border border-slate-800 text-center">
-                            <span class="print-only hidden font-bold text-[9px]">${item.fisikScan}</span>
-                            <input type="number" min="0" onchange="secureUpdateFisikKeepstock(this, '${escapeJsAttr(item.sku)}', 'scan')" value="${item.fisikScan}" class="w-14 px-1 py-1 bg-[#050914] border border-slate-700 focus:border-sky-500 rounded text-center text-xs font-bold text-slate-300 outline-none transition-colors no-print">
-                        </td>
-                        <td class="p-2 border border-slate-800 text-center">
-                            <span class="print-only hidden font-bold text-[9px]">${item.keepQty > 0 ? item.keepQty : 0}</span>
-                            <input type="number" min="0" onchange="secureUpdateFisikKeepstock(this, '${escapeJsAttr(item.sku)}', 'keep')" value="${item.keepQty}" class="w-14 px-1 py-1 bg-[#050914] border border-slate-700 focus:border-amber-500 rounded text-center text-xs font-bold text-amber-400 outline-none transition-colors mb-0.5 no-print">
-                            <div class="text-[8px] text-slate-400 truncate max-w-[60px] mx-auto" title="${item.keepCtns}">${item.keepQty > 0 && item.keepCtns !== '-' ? item.keepCtns : ''}</div>
-                        </td>
-                        <td class="p-2 border border-slate-800 text-center text-emerald-400 font-bold">${item.fisik}</td>
-                        <td class="p-2 border border-slate-800 text-center text-rose-400 font-bold">${item.dif > 0 ? '+' + item.dif : item.dif}</td>
-                        <td class="p-2 border border-slate-800 text-center">${renderCheckCellTable(globalIndex, 1, item.check1, true, item.sku, item.fisikScan)}</td>
-                        <td class="p-2 border border-slate-800 text-center">${renderCheckCellTable(globalIndex, 2, item.check2, item.check1 !== null, item.sku, (item.check1 && item.check1.qty !== undefined) ? item.check1.qty : item.fisikScan)}</td>
-                        <td class="p-2 border border-slate-800 text-center">${renderCheckCellTable(globalIndex, 3, item.check3, item.check2 !== null, item.sku, (item.check2 && item.check2.qty !== undefined) ? item.check2.qty : ((item.check1 && item.check1.qty !== undefined) ? item.check1.qty : item.fisikScan))}</td>
-                        <td id="done_sc_cell_${item.sku}" class="p-2 border border-slate-800 text-center whitespace-nowrap">
-                            ${((item.check3 !== null) || (tempCheckInputs[`chk_3_${item.sku}`] !== undefined && tempCheckInputs[`chk_3_${item.sku}`] !== '')) ? `
-                                <button type="button" onclick="finalizeDoneSc('${escapeJsAttr(item.sku)}')" class="bg-teal-500/20 hover:bg-teal-500 hover:text-slate-950 text-teal-300 border border-teal-500/40 font-bold text-[10px] px-2.5 py-1 rounded-lg flex items-center justify-center gap-1 shadow-sm transition-all uppercase tracking-wider mx-auto" title="DONE SC SKU ${item.sku}">
-                                    <i class="fa-solid fa-circle-check text-xs text-teal-400"></i> DONE SC
+                            <div class="grid grid-cols-2 gap-2 text-[11px]">
+                                <button type="button" onclick="secureEditData('${escapeJsAttr(item.sku)}', 'rackMaster')" class="bg-slate-900/80 border border-slate-800 rounded-xl px-2.5 py-1.5 text-left flex items-center justify-between gap-1 active:bg-slate-800">
+                                    <span class="text-slate-400 text-[10px]">Rak Tarikan:</span>
+                                    <span class="font-bold text-slate-200 truncate">${escapeHtml(item.rackMaster || '-')} <i class="fa-solid fa-pencil text-[9px] text-slate-500 ml-0.5"></i></span>
                                 </button>
-                                <span class="print-only hidden text-[9px] font-bold text-center">DONE SC</span>
-                            ` : `<span class="text-slate-600 font-mono text-[10px]">-</span>`}
-                        </td>
-                    </tr>
-                `);
-            }
+                                <button type="button" onclick="secureEditData('${escapeJsAttr(item.sku)}', 'rackScan')" class="bg-slate-900/80 border border-slate-800 rounded-xl px-2.5 py-1.5 text-left flex items-center justify-between gap-1 active:bg-slate-800">
+                                    <span class="text-slate-400 text-[10px]">Rak Scan:</span>
+                                    <span class="font-bold text-amber-300 truncate">${escapeHtml(item.rackScan || '-')} <i class="fa-solid fa-pencil text-[9px] text-amber-500/60 ml-0.5"></i></span>
+                                </button>
+                            </div>
 
-            htmlBuffer.push(`</tbody></table></div>`);
+                            <div class="text-xs text-slate-200 font-semibold uppercase leading-snug break-words">
+                                ${escapeHtml(item.desc)}
+                            </div>
+
+                            <div class="grid grid-cols-4 gap-1.5 bg-[#050914] p-2 rounded-xl border border-slate-800/80 text-center items-center">
+                                <div>
+                                    <span class="block text-[9px] text-slate-400 font-bold uppercase">Sys</span>
+                                    <span class="text-xs font-black text-sky-300">${item.sys}</span>
+                                </div>
+                                <div>
+                                    <span class="block text-[9px] text-slate-400 font-bold uppercase mb-0.5">Scan</span>
+                                    <input type="number" min="0" onchange="secureUpdateFisikKeepstock(this, '${escapeJsAttr(item.sku)}', 'scan')" value="${item.fisikScan}" class="w-full px-1 py-1 bg-[#0b1120] border border-slate-700 focus:border-sky-500 rounded-lg text-center text-xs font-bold text-slate-200 outline-none">
+                                </div>
+                                <div>
+                                    <span class="block text-[9px] text-slate-400 font-bold uppercase mb-0.5">Keep</span>
+                                    <input type="number" min="0" onchange="secureUpdateFisikKeepstock(this, '${escapeJsAttr(item.sku)}', 'keep')" value="${item.keepQty}" class="w-full px-1 py-1 bg-[#0b1120] border border-slate-700 focus:border-amber-500 rounded-lg text-center text-xs font-bold text-amber-400 outline-none">
+                                    ${item.keepQty > 0 && item.keepCtns !== '-' ? `<div class="text-[8px] text-slate-400 truncate mt-0.5" title="${escapeHtml(item.keepCtns)}">${escapeHtml(item.keepCtns)}</div>` : ''}
+                                </div>
+                                <div>
+                                    <span class="block text-[9px] text-slate-400 font-bold uppercase">Total</span>
+                                    <span class="text-xs font-black text-emerald-400">${item.fisik}</span>
+                                </div>
+                            </div>
+
+                            <div class="space-y-1.5 pt-1 border-t border-slate-800/80">
+                                <div class="flex items-center justify-between gap-2 bg-slate-900/50 px-2.5 py-2 rounded-xl border border-slate-800/60">
+                                    <span class="text-[11px] font-bold text-slate-300 shrink-0">1. Check 1</span>
+                                    <div class="flex-1 flex justify-end">${renderCheckCellTable(globalIndex, 1, item.check1, true, item.sku, item.fisikScan)}</div>
+                                </div>
+                                <div class="flex items-center justify-between gap-2 bg-slate-900/50 px-2.5 py-2 rounded-xl border border-slate-800/60">
+                                    <span class="text-[11px] font-bold text-slate-300 shrink-0">2. Verify MP</span>
+                                    <div class="flex-1 flex justify-end">${renderCheckCellTable(globalIndex, 2, item.check2, item.check1 !== null, item.sku, prevQty2)}</div>
+                                </div>
+                                <div class="flex items-center justify-between gap-2 bg-slate-900/50 px-2.5 py-2 rounded-xl border border-slate-800/60">
+                                    <span class="text-[11px] font-bold text-slate-300 shrink-0">3. ABM Check</span>
+                                    <div class="flex-1 flex justify-end">${renderCheckCellTable(globalIndex, 3, item.check3, item.check2 !== null, item.sku, prevQty3)}</div>
+                                </div>
+                            </div>
+
+                            <div id="done_sc_cell_${escapeHtml(item.sku)}" class="pt-1">
+                                ${hasAbm ? `
+                                    <button type="button" onclick="finalizeDoneSc('${escapeJsAttr(item.sku)}')" class="w-full bg-teal-500/20 hover:bg-teal-500 hover:text-slate-950 text-teal-300 border border-teal-500/40 font-black text-xs py-2 rounded-xl flex items-center justify-center gap-1.5 shadow-sm transition-all uppercase tracking-wider">
+                                        <i class="fa-solid fa-circle-check text-sm text-teal-400"></i> DONE SC
+                                    </button>
+                                ` : ''}
+                            </div>
+                        </div>
+                    `);
+                }
+                htmlBuffer.push(`</div>`);
+            } else {
+                htmlBuffer.push(`
+                    <div class="overflow-x-auto">
+                        <table class="w-full text-left border-collapse text-xs">
+                            <thead>
+                                <tr class="bg-slate-900 text-slate-300 border border-slate-800">
+                                    <th class="p-2 border border-slate-800 text-center w-8">No</th>
+                                    <th class="p-2 border border-slate-800 text-center w-16">Rak Tarikan Data</th>
+                                    <th class="p-2 border border-slate-800 text-center w-16">Rak Scanning</th>
+                                    <th class="p-2 border border-slate-800 w-24">SKU</th>
+                                    <th class="p-2 border border-slate-800">Deskripsi Barang</th>
+                                    <th class="p-2 border border-slate-800 text-center w-10">Sys</th>
+                                    <th class="p-2 border border-slate-800 text-center w-12">Fisik Scan</th>
+                                    <th class="p-2 border border-slate-800 text-center w-14">Keepstock</th>
+                                    <th class="p-2 border border-slate-800 text-center w-10">= Total</th>
+                                    <th class="p-2 border border-slate-800 text-center w-12">Selisih</th>
+                                    <th class="p-2 border border-slate-800 text-center min-w-[90px]">Check 1</th>
+                                    <th class="p-2 border border-slate-800 text-center min-w-[125px]">Verify MP</th>
+                                    <th class="p-2 border border-slate-800 text-center min-w-[125px]">ABM CHECK</th>
+                                    <th class="p-2 border border-slate-800 text-center min-w-[115px]">
+                                        <button type="button" onclick="batchFinalizeDoneSc()" class="bg-teal-500 hover:bg-teal-400 text-slate-950 font-black text-[10px] px-2.5 py-1 rounded-lg flex items-center justify-center gap-1 shadow-md uppercase tracking-wider mx-auto" title="DONE SC semua data ABM CHECK">
+                                            <i class="fa-solid fa-circle-check text-xs"></i> DONE SC
+                                        </button>
+                                    </th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                `);
+
+                for (let index = startIdx; index < endIdx; index++) {
+                    const item = filtered[index];
+                    const globalIndex = item.globalIndex;
+
+                    htmlBuffer.push(`
+                        <tr class="border border-slate-800 hover:bg-slate-900/50">
+                            <td class="p-2 border border-slate-800 text-center text-slate-400">${index + 1}</td>
+                            <td class="p-2 border border-slate-800 text-center font-bold text-slate-300 cursor-pointer hover:bg-slate-700" onclick="secureEditData('${escapeJsAttr(item.sku)}', 'rackMaster')" title="Edit Rak Tarikan">
+                                ${escapeHtml(item.rackMaster || '-')} <i class="fa-solid fa-pencil text-[9px] text-slate-500 ml-1 no-print"></i>
+                            </td>
+                            <td class="p-2 border border-slate-800 text-center font-bold text-amber-300 cursor-pointer hover:bg-slate-700" onclick="secureEditData('${escapeJsAttr(item.sku)}', 'rackScan')" title="Edit Rak Scanning">
+                                ${escapeHtml(item.rackScan || '-')} <i class="fa-solid fa-pencil text-[9px] text-amber-500/50 ml-1 no-print"></i>
+                            </td>
+                            <td class="p-2 border border-slate-800 font-mono text-sky-400 font-bold cursor-pointer hover:bg-slate-700" onclick="secureEditData('${escapeJsAttr(item.sku)}', 'sku')" title="Edit SKU">
+                                ${escapeHtml(item.sku)} <i class="fa-solid fa-pencil text-[9px] text-sky-500/50 ml-1 no-print"></i>
+                            </td>
+                            <td class="p-2 border border-slate-800 text-slate-200 truncate max-w-[160px] md:max-w-[240px] xl:max-w-[320px] uppercase font-medium" title="${escapeHtml(item.desc)}">${escapeHtml(item.desc)}</td>
+                            <td class="p-2 border border-slate-800 text-center text-sky-300">${item.sys}</td>
+                            <td class="p-2 border border-slate-800 text-center">
+                                <span class="print-only hidden font-bold text-[9px]">${item.fisikScan}</span>
+                                <input type="number" min="0" onchange="secureUpdateFisikKeepstock(this, '${escapeJsAttr(item.sku)}', 'scan')" value="${item.fisikScan}" class="w-14 px-1 py-1 bg-[#050914] border border-slate-700 focus:border-sky-500 rounded text-center text-xs font-bold text-slate-300 outline-none transition-colors no-print">
+                            </td>
+                            <td class="p-2 border border-slate-800 text-center">
+                                <span class="print-only hidden font-bold text-[9px]">${item.keepQty > 0 ? item.keepQty : 0}</span>
+                                <input type="number" min="0" onchange="secureUpdateFisikKeepstock(this, '${escapeJsAttr(item.sku)}', 'keep')" value="${item.keepQty}" class="w-14 px-1 py-1 bg-[#050914] border border-slate-700 focus:border-amber-500 rounded text-center text-xs font-bold text-amber-400 outline-none transition-colors mb-0.5 no-print">
+                                <div class="text-[8px] text-slate-400 truncate max-w-[60px] mx-auto" title="${escapeHtml(item.keepCtns)}">${item.keepQty > 0 && item.keepCtns !== '-' ? escapeHtml(item.keepCtns) : ''}</div>
+                            </td>
+                            <td class="p-2 border border-slate-800 text-center text-emerald-400 font-bold">${item.fisik}</td>
+                            <td class="p-2 border border-slate-800 text-center text-rose-400 font-bold">${item.dif > 0 ? '+' + item.dif : item.dif}</td>
+                            <td class="p-2 border border-slate-800 text-center">${renderCheckCellTable(globalIndex, 1, item.check1, true, item.sku, item.fisikScan)}</td>
+                            <td class="p-2 border border-slate-800 text-center">${renderCheckCellTable(globalIndex, 2, item.check2, item.check1 !== null, item.sku, (item.check1 && item.check1.qty !== undefined) ? item.check1.qty : item.fisikScan)}</td>
+                            <td class="p-2 border border-slate-800 text-center">${renderCheckCellTable(globalIndex, 3, item.check3, item.check2 !== null, item.sku, (item.check2 && item.check2.qty !== undefined) ? item.check2.qty : ((item.check1 && item.check1.qty !== undefined) ? item.check1.qty : item.fisikScan))}</td>
+                            <td id="done_sc_cell_${escapeHtml(item.sku)}" class="p-2 border border-slate-800 text-center whitespace-nowrap">
+                                ${((item.check3 !== null) || (tempCheckInputs[`chk_3_${item.sku}`] !== undefined && tempCheckInputs[`chk_3_${item.sku}`] !== '')) ? `
+                                    <button type="button" onclick="finalizeDoneSc('${escapeJsAttr(item.sku)}')" class="bg-teal-500/20 hover:bg-teal-500 hover:text-slate-950 text-teal-300 border border-teal-500/40 font-bold text-[10px] px-2.5 py-1 rounded-lg flex items-center justify-center gap-1 shadow-sm transition-all uppercase tracking-wider mx-auto" title="DONE SC SKU ${escapeHtml(item.sku)}">
+                                        <i class="fa-solid fa-circle-check text-xs text-teal-400"></i> DONE SC
+                                    </button>
+                                    <span class="print-only hidden text-[9px] font-bold text-center">DONE SC</span>
+                                ` : `<span class="text-slate-600 font-mono text-[10px]">-</span>`}
+                            </td>
+                        </tr>
+                    `);
+                }
+
+                htmlBuffer.push(`</tbody></table></div>`);
+            }
 
             if (!isPrintingUntally && totalPages > 1) {
                 htmlBuffer.push(`
@@ -3805,7 +3917,7 @@
                     <div class="no-print">
                         <button type="button" onclick="editCheckData('${escapeJsAttr(sku)}', ${checkNum})" class="w-full bg-emerald-500/10 hover:bg-emerald-500/30 border border-emerald-500/50 rounded-lg p-1.5 flex flex-col items-center justify-center transition-all cursor-pointer group" title="${rawTime ? 'Waktu input: ' + rawTime + ' — ' : ''}Klik untuk edit/hapus">
                             <div class="font-black text-[12px] text-emerald-400 group-hover:text-emerald-300">Qty: ${checkData.qty} <i class="fa-solid fa-pencil text-[9px] ml-1 opacity-50"></i></div>
-                            <div class="text-[8px] text-emerald-200/60 uppercase mt-0.5">${checkData.inspector}</div>
+                            <div class="text-[8px] text-emerald-200/60 uppercase mt-0.5">${escapeHtml(checkData.inspector)}</div>
                             ${timeBadgeHtml}
                         </button>
                     </div>
@@ -3822,12 +3934,12 @@
             const currentVal = tempCheckInputs[inputId] !== undefined ? tempCheckInputs[inputId] : '';
             const isSameAsPrev = currentVal !== '' && parseInt(currentVal) === prevQty;
 
-            // Check 2 dan Verify MP dilengkapi tombol ceklis otomatis
+            // Check 2 dan ABM CHECK: tombol centang langsung menyimpan Qty (pakai input jika diisi, atau prevQty jika kosong)
             if (checkNum === 2 || checkNum === 3) {
                 return `
                     <div class="no-print flex items-center justify-center gap-1.5">
-                        <input type="number" id="${inputId}" value="${currentVal}" min="0" oninput="onCheckInputChanged('${escapeJsAttr(sku)}', ${checkNum}, this.value, ${prevQty})" onkeydown="if(event.key==='Enter') processGlobalCheckSubmit()" placeholder="Qty.." class="w-14 px-1.5 py-2 bg-[#050914] border-2 ${isSameAsPrev ? 'border-emerald-500/80' : 'border-slate-700'} rounded-lg text-xs text-center font-black text-sky-400 outline-none focus:border-sky-500 focus:shadow-[0_0_8px_rgba(14,165,233,0.3)] transition-all">
-                        <button type="button" id="btn_chk_${checkNum}_${sku}" onclick="autoFillCheckQty('${escapeJsAttr(sku)}', ${checkNum}, ${prevQty})" class="h-8 w-8 ${isSameAsPrev ? 'bg-emerald-500 text-slate-950 font-bold border-emerald-400' : 'bg-emerald-500/20 hover:bg-emerald-500 hover:text-slate-950 text-emerald-400 border-emerald-500/40'} border rounded-lg flex items-center justify-center transition-all active:scale-90 shadow-sm shrink-0" title="Ceklis jika Qty sama dengan sebelumnya (${prevQty})">
+                        <input type="number" id="${inputId}" value="${currentVal}" min="0" oninput="onCheckInputChanged('${escapeJsAttr(sku)}', ${checkNum}, this.value, ${prevQty})" onkeydown="if(event.key==='Enter') saveSingleCheckItem('${escapeJsAttr(sku)}', ${checkNum}, ${prevQty})" placeholder="Qty.." class="w-14 px-1.5 py-2 bg-[#050914] border-2 ${isSameAsPrev ? 'border-emerald-500/80' : 'border-slate-700'} rounded-lg text-xs text-center font-black text-sky-400 outline-none focus:border-sky-500 focus:shadow-[0_0_8px_rgba(14,165,233,0.3)] transition-all">
+                        <button type="button" id="btn_chk_${checkNum}_${sku}" onclick="saveSingleCheckItem('${escapeJsAttr(sku)}', ${checkNum}, ${prevQty})" class="h-8 w-8 ${isSameAsPrev ? 'bg-emerald-500 text-slate-950 font-bold border-emerald-400' : 'bg-emerald-500/20 hover:bg-emerald-500 hover:text-slate-950 text-emerald-400 border-emerald-500/40'} border rounded-lg flex items-center justify-center transition-all active:scale-90 shadow-sm shrink-0" title="Simpan langsung (jika kosong otomatis pakai Qty ${prevQty})">
                             <i class="fa-solid fa-check text-xs"></i>
                         </button>
                     </div>
@@ -3835,10 +3947,13 @@
                 `;
             }
 
-            // Check 1 standard input
+            // Check 1 dilengkapi tombol centang simpan langsung
             return `
                 <div class="no-print flex items-center justify-center gap-1.5">
-                    <input type="number" id="${inputId}" value="${currentVal}" min="0" oninput="tempCheckInputs['${inputId}'] = this.value; saveTempCheckInputs();" onkeydown="if(event.key==='Enter') processGlobalCheckSubmit()" placeholder="Qty.." class="w-16 px-1.5 py-2 bg-[#050914] border-2 border-slate-700 rounded-lg text-xs text-center font-black text-sky-400 outline-none focus:border-sky-500 focus:shadow-[0_0_8px_rgba(14,165,233,0.3)] transition-all">
+                    <input type="number" id="${inputId}" value="${currentVal}" min="0" oninput="tempCheckInputs['${inputId}'] = this.value; saveTempCheckInputs();" onkeydown="if(event.key==='Enter') saveSingleCheckItem('${escapeJsAttr(sku)}', 1, ${prevQty})" placeholder="Qty.." class="w-14 px-1.5 py-2 bg-[#050914] border-2 border-slate-700 rounded-lg text-xs text-center font-black text-sky-400 outline-none focus:border-sky-500 focus:shadow-[0_0_8px_rgba(14,165,233,0.3)] transition-all">
+                    <button type="button" id="btn_chk_1_${sku}" onclick="saveSingleCheckItem('${escapeJsAttr(sku)}', 1, ${prevQty})" class="h-8 w-8 bg-sky-500/20 hover:bg-sky-500 hover:text-slate-950 text-sky-400 border border-sky-500/40 rounded-lg flex items-center justify-center transition-all active:scale-90 shadow-sm shrink-0" title="Simpan Check 1">
+                        <i class="fa-solid fa-check text-xs"></i>
+                    </button>
                 </div>
                 <div class="print-only hidden text-[9px] text-slate-500 italic">-</div>
             `;
@@ -3849,15 +3964,20 @@
             if (!cell) return;
             const posItem = posData.find(p => p && p.sku === sku);
             const shouldShow = Boolean(hasAbmValue || (posItem && posItem.check3 !== null));
+            const mobileMode = isMobileUntallyView();
             if (shouldShow) {
-                cell.innerHTML = `
+                cell.innerHTML = mobileMode ? `
+                    <button type="button" onclick="finalizeDoneSc('${escapeJsAttr(sku)}')" class="w-full bg-teal-500/20 hover:bg-teal-500 hover:text-slate-950 text-teal-300 border border-teal-500/40 font-black text-xs py-2 rounded-xl flex items-center justify-center gap-1.5 shadow-sm transition-all uppercase tracking-wider">
+                        <i class="fa-solid fa-circle-check text-sm text-teal-400"></i> DONE SC
+                    </button>
+                ` : `
                     <button type="button" onclick="finalizeDoneSc('${escapeJsAttr(sku)}')" class="bg-teal-500/20 hover:bg-teal-500 hover:text-slate-950 text-teal-300 border border-teal-500/40 font-bold text-[10px] px-2.5 py-1 rounded-lg flex items-center justify-center gap-1 shadow-sm transition-all uppercase tracking-wider mx-auto" title="DONE SC SKU ${escapeHtml(sku)}">
                         <i class="fa-solid fa-circle-check text-xs text-teal-400"></i> DONE SC
                     </button>
                     <span class="print-only hidden text-[9px] font-bold text-center">DONE SC</span>
                 `;
             } else {
-                cell.innerHTML = `<span class="text-slate-600 font-mono text-[10px]">-</span>`;
+                cell.innerHTML = mobileMode ? '' : `<span class="text-slate-600 font-mono text-[10px]">-</span>`;
             }
         }
 
@@ -3914,6 +4034,71 @@
 
             const checkLabel = checkNum === 3 ? 'ABM CHECK' : (checkNum === 2 ? 'Verify MP' : 'Check 1');
             showToast(`SKU ${sku}: ${checkLabel} diisi ${prevQty} (sama dengan sebelumnya)`, 'success');
+        }
+
+        function saveSingleCheckItem(sku, checkNum, prevQty = 0) {
+            const cleanSku = cleanSkuValue(sku);
+            const inspectorEl = document.getElementById('globalCheckInspector');
+            const inspector = inspectorEl ? inspectorEl.value : '';
+            if (!inspector) {
+                showToast("Pilih Petugas Verifikasi terlebih dahulu!", "warning");
+                if (inspectorEl) {
+                    inspectorEl.focus();
+                    inspectorEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                }
+                return;
+            }
+
+            const inputId = `chk_${checkNum}_${cleanSku}`;
+            const inputEl = document.getElementById(inputId);
+            const rawInput = inputEl ? String(inputEl.value).trim() : (tempCheckInputs[inputId] !== undefined ? String(tempCheckInputs[inputId]).trim() : '');
+
+            let val;
+            if (rawInput !== '') {
+                val = parseInt(rawInput, 10);
+            } else if (checkNum === 2 || checkNum === 3) {
+                val = parseInt(prevQty, 10);
+            } else {
+                showToast(`Isi Qty Check 1 untuk SKU ${cleanSku} terlebih dahulu!`, "warning");
+                if (inputEl) inputEl.focus();
+                return;
+            }
+
+            if (isNaN(val) || val < 0) {
+                showToast("Qty harus berupa angka 0 atau lebih.", "warning");
+                if (inputEl) inputEl.focus();
+                return;
+            }
+
+            const lockedSet = getLockedSkus();
+            const item = posData.find(p => p && cleanSkuValue(p.sku) === cleanSku);
+            if (!item || item.status !== 'UNTALLY' || doneScSkus.has(cleanSku) || lockedSet.has(cleanSku)) {
+                delete tempCheckInputs[inputId];
+                saveTempCheckInputs();
+                renderActiveTabUI();
+                showToast(`SKU ${cleanSku} sudah berstatus TALLY/DONE SC (terkunci).`, "warning");
+                return;
+            }
+
+            const checkRecord = { qty: val, inspector, time: getCurrentFormattedDate() };
+            item[`check${checkNum}`] = checkRecord;
+            updatePosFisikAfterCheck(item, val);
+
+            delete tempCheckInputs[inputId];
+            saveTempCheckInputs();
+            lastLocalEditAt = Date.now();
+
+            const checkLabel = checkNum === 3 ? 'ABM CHECK' : (checkNum === 2 ? 'Verify MP' : 'Check 1');
+            recordActivity('VERIFIKASI_UNTALLY', item.sku, `${checkLabel} SKU ${item.sku}: Fisik Scan ${val} + KS ${item.keepQty} = ${item.fisik} (Selisih: ${item.dif})`, inspector);
+
+            renderActiveTabUI();
+            saveToLocalStorage(true, false);
+
+            if (item.status === 'TALLY') {
+                showToast(`SKU ${cleanSku}: ${checkLabel} tersimpan (Qty: ${val} — TALLY)!`, 'success');
+            } else {
+                showToast(`SKU ${cleanSku}: ${checkLabel} tersimpan (Qty: ${val}).`, 'success');
+            }
         }
 
         function editCheckData(sku, checkNum) {
