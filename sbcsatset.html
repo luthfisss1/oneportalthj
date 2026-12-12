@@ -1451,12 +1451,26 @@
             });
         }
 
+        function persistDirtySyncState() {
+            if (!currentStore) return;
+            try {
+                localforage.setItem(getStorageKey('dirtySyncQueue'), {
+                    dirtyLocalSkus: Array.from(dirtyLocalSkus),
+                    dirtyLocalAbsoluteSkus: Array.from(dirtyLocalAbsoluteSkus),
+                    dirtyBaseCloudQty: Object.fromEntries(dirtyBaseCloudQty),
+                    pendingScanDeltas: Object.fromEntries(pendingScanDeltas),
+                    hasUnpushedLocalChanges: hasUnpushedLocalChanges || dirtyLocalSkus.size > 0 || pendingScanDeltas.size > 0
+                });
+            } catch (e) {}
+        }
+
         function clearDirtySyncState() {
             dirtyLocalSkus.clear();
             dirtyLocalAbsoluteSkus.clear();
             dirtyBaseCloudQty.clear();
             pendingScanDeltas.clear();
             hasUnpushedLocalChanges = false;
+            persistDirtySyncState();
         }
 
         function saveManualOverrides() {
@@ -2571,12 +2585,21 @@
             } catch (err) { console.error("LocalForage error:", err); }
 
             if (syncTimeout) { clearTimeout(syncTimeout); syncTimeout = null; }
+            persistDirtySyncState();
             if (!skipCloudPush) {
                 hasUnpushedLocalChanges = true;
                 localMutationVersion++;
+                persistDirtySyncState();
+                const qCount = Math.max(dirtyLocalSkus.size, pendingScanDeltas.size);
+                const lblEl = document.getElementById('syncTextLabel');
+                const icEl = document.getElementById('syncStatusIcon');
+                if (qCount > 0 && !isUploadInFlight) {
+                    if (icEl) icEl.className = "fa-solid fa-cloud-arrow-up text-amber-400";
+                    if (lblEl) lblEl.innerText = `Antre (${qCount})`;
+                }
                 const jitterDelay = immediatePush
-                    ? (850 + Math.floor(Math.random() * 950))
-                    : (1500 + Math.floor(Math.random() * 1400));
+                    ? (700 + Math.floor(Math.random() * 800))
+                    : (1300 + Math.floor(Math.random() * 1200));
                 syncTimeout = setTimeout(() => { uploadAllDataToCloud(); }, jitterDelay);
             }
         }
@@ -2586,43 +2609,30 @@
         }
 
         function buildSaveAllDataPayload(logsToSend = [], forceFull = false) {
-            // ANTI-TERTIMPA MULTI-HP:
-            // Selalu kirim seluruh data gabungan hasil Pull-Before-Push (jangan pernah memotong payload hanya 1 SKU
-            // ke endpoint saveAllData, karena Apps Script yang menimpa sheet akan menghapus data HP lain!).
-            const effectivePos = posData;
+            // PAYLOAD RINGAN ANTI-TIMEOUT (COMPATIBLE DENGAN MERGE SERVER Code_gs_fixed):
+            // Code.gs selalu membaca seluruh POS_[CABANG] existing lalu menggabungkan posData yang dikirim.
+            // Kirim HANYA SKU yang berubah di HP ini (1-20 SKU, ~1 KB) agar upload selesai < 1 detik
+            // dan tidak pernah membebani memori/kuota HP maupun antrean LockService saat 10+ HP scan barengan!
+            const useDeltaSubset = !forceFull && dirtyLocalSkus.size > 0;
+            const effectivePos = useDeltaSubset
+                ? posData.filter(item => item && dirtyLocalSkus.has(cleanSkuValue(item.sku)))
+                : posData;
 
             const cloudPosData = effectivePos.map(item => ({
-                ...item,
-                status: item.status || (item.dif === 0 ? "TALLY" : "UNTALLY"),
-                finalStatus: item.finalStatus || item.status || (item.dif === 0 ? "TALLY" : "UNTALLY"),
+                rack: item.rack || item.rackScan || '-',
+                sku: cleanSkuValue(item.sku),
+                desc: item.desc || 'DESKRIPSI TIDAK TERDAFTAR',
+                sys: Number(item.sys) || 0,
                 fisikScan: Number(item.fisikScan) || 0,
                 keepQty: Number(item.keepQty) || 0,
                 fisik: calculateTotalFisik(item.fisikScan, item.keepQty),
+                status: item.status || (item.dif === 0 ? "TALLY" : "UNTALLY"),
+                finalStatus: item.finalStatus || item.status || (item.dif === 0 ? "TALLY" : "UNTALLY"),
                 scanTime: `${stripScanMetaTag(item.scanTime || getCurrentFormattedDate())} [SCAN:${Number(item.fisikScan) || 0}|KS:${Number(item.keepQty) || 0}]`,
                 check1: formatCheck(item.check1),
                 check2: formatCheck(item.check2),
                 check3: formatCheck(item.check3),
                 doneScDate: item.doneScDate || ''
-            }));
-            const cloudRawScanning = rawScanning.map(item => ({
-                ...item,
-                qty: Number(item.inputScanQty !== undefined ? item.inputScanQty : item.qty) || 0,
-                inputScanQty: Number(item.inputScanQty !== undefined ? item.inputScanQty : item.qty) || 0,
-                isPureScan: true,
-                scanTime: stripScanMetaTag(item.scanTime || '')
-            }));
-
-            const STORE_CODE_MAP_SYNC = { 'XCMG': 'JW1023', 'XKLR': 'JW5003', 'XCIH': 'JW1032' };
-            const scStoreCode = STORE_CODE_MAP_SYNC[currentStore] || currentStore;
-            const doneScList = effectivePos.filter(p => p.status === 'DONE SC' || doneScSkus.has(p.sku)).map(p => ({
-                storeCode: scStoreCode,
-                remark: `${currentStore} SC ` + (getItemDoneScDateStr(p) !== "-" ? getItemDoneScDateStr(p) : "").replace(/\//g, ""),
-                sku: p.sku,
-                physicalBalance: Number(p.fisik !== undefined ? p.fisik : p.fisikScan) || 0,
-                systemBalance: Number(p.sys) || 0,
-                variance: Number(p.dif) || 0,
-                assignment: "Store Initiative (Balance Check by Gondola)",
-                doneScDate: p.doneScDate || (p.check3 ? (typeof p.check3 === "string" ? (parseCheckStr(p.check3)?.time || "") : (p.check3.time || "")) : "")
             }));
 
             const scanDeltasPayload = {};
@@ -2636,20 +2646,14 @@
 
             return {
                 action: "saveAllData",
-                isDeltaSync: false,
+                isDeltaSync: useDeltaSubset,
                 deviceId: DEVICE_ID,
                 syncId: syncId,
                 scanDeltas: scanDeltasPayload,
                 changedSkus: Array.from(dirtyLocalSkus),
                 storeCode: currentStore,
-                rawScanning: cloudRawScanning,
                 posData: cloudPosData,
-                keepstockData: keepstockRowsList,
                 activityLogs: logsToSend,
-                deletedSkus: Array.from(deletedSkus),
-                doneScSkus: Array.from(doneScSkus),
-                lockedTallySkus: Array.from(lockedTallySkus),
-                doneScData: doneScList,
                 updatedAt: new Date().toISOString()
             };
         }
@@ -2781,7 +2785,7 @@
                     lastSuccess = success;
 
                     if (success) {
-                        if (payloadData && payloadData.scanDeltas) {
+                        if (!lastPostWasOpaque && payloadData && payloadData.scanDeltas) {
                             Object.keys(payloadData.scanDeltas).forEach(k => {
                                 const sentDelta = Number(payloadData.scanDeltas[k]) || 0;
                                 if (sentDelta > 0 && pendingScanDeltas.has(k)) {
@@ -2790,6 +2794,7 @@
                                     else pendingScanDeltas.delete(k);
                                 }
                             });
+                            persistDirtySyncState();
                         }
                         if (logsToSend.length > 0) {
                             pendingLogQueue = pendingLogQueue.slice(logsToSend.length);
@@ -2870,9 +2875,17 @@
                             }
                         }
 
-                        if (localMutationVersion === sentVersion) {
+                        if (lastPostWasOpaque && sentDirtySnapshot.size > 0 && overwrittenSkus.length > 0) {
+                            // Jalur no-cors belum terkonfirmasi masuk di Spreadsheet -> jangan hapus antrean, retry 4 detik lagi!
+                            hasUnpushedLocalChanges = true;
+                            persistDirtySyncState();
+                            if (!syncTimeout) {
+                                syncTimeout = setTimeout(() => { uploadAllDataToCloud(); }, 4000);
+                            }
+                        } else if (localMutationVersion === sentVersion) {
                             clearDirtySyncState();
                         } else {
+                            persistDirtySyncState();
                             uploadAgainRequested = true;
                         }
 
@@ -2921,7 +2934,7 @@
         async function loadFromLocalStorage() {
             if (!currentStore) return;
             try {
-                const [savedRaw, savedMaster, savedPos, savedLogs, savedScanRecords, savedKeepstockMap, savedKeepstockRows, savedDeleted, savedDoneSc, savedImportedFiles, savedLockedTally, savedLockedSnaps, savedMasterUpdateInfo, savedManualSys, savedManualDesc] = await Promise.all([
+                const [savedRaw, savedMaster, savedPos, savedLogs, savedScanRecords, savedKeepstockMap, savedKeepstockRows, savedDeleted, savedDoneSc, savedImportedFiles, savedLockedTally, savedLockedSnaps, savedMasterUpdateInfo, savedManualSys, savedManualDesc, savedDirtyQueue] = await Promise.all([
                     localforage.getItem(getStorageKey('rawScanning')),
                     localforage.getItem(getStorageKey('masterSystem')),
                     localforage.getItem(getStorageKey('posData')),
@@ -2936,7 +2949,8 @@
                     localforage.getItem(getStorageKey('lockedSnapshots')),
                     localforage.getItem(getStorageKey('masterUpdateInfo')),
                     localforage.getItem(getStorageKey('manualEditedSys')),
-                    localforage.getItem(getStorageKey('manualEditedDesc'))
+                    localforage.getItem(getStorageKey('manualEditedDesc')),
+                    localforage.getItem(getStorageKey('dirtySyncQueue'))
                 ]);
                 deletedSkus = Array.isArray(savedDeleted) ? new Set(savedDeleted) : new Set();
                 doneScSkus = Array.isArray(savedDoneSc) ? new Set(savedDoneSc) : new Set();
@@ -2978,8 +2992,19 @@
 
             rebuildMasterCache();
             const fixedOnLoad = sanitizeAndSyncRawScanning();
+            if (savedDirtyQueue && typeof savedDirtyQueue === 'object') {
+                dirtyLocalSkus = new Set(Array.isArray(savedDirtyQueue.dirtyLocalSkus) ? savedDirtyQueue.dirtyLocalSkus : []);
+                dirtyLocalAbsoluteSkus = new Set(Array.isArray(savedDirtyQueue.dirtyLocalAbsoluteSkus) ? savedDirtyQueue.dirtyLocalAbsoluteSkus : []);
+                dirtyBaseCloudQty = new Map(Object.entries(savedDirtyQueue.dirtyBaseCloudQty || {}).map(([k, v]) => [k, Number(v) || 0]));
+                pendingScanDeltas = new Map(Object.entries(savedDirtyQueue.pendingScanDeltas || {}).map(([k, v]) => [k, Number(v) || 0]));
+                hasUnpushedLocalChanges = Boolean(savedDirtyQueue.hasUnpushedLocalChanges || dirtyLocalSkus.size > 0 || pendingScanDeltas.size > 0);
+                if (hasUnpushedLocalChanges) lastLocalEditAt = Date.now();
+            }
             processToPOS();
             if (fixedOnLoad > 0) saveToLocalStorage(true, false);
+            else if (hasUnpushedLocalChanges || dirtyLocalSkus.size > 0 || pendingScanDeltas.size > 0) {
+                setTimeout(() => { uploadAllDataToCloud(); }, 1200);
+            }
             renderActiveTabUI();
         }
 
