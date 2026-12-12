@@ -1386,6 +1386,68 @@
         let lastMasterUploadFinishedAt = 0;
         let lastLocalEditAt = 0;
         let manualEditedKeepstock = new Map();
+        let manualEditedSys = new Map();
+        let manualEditedDesc = new Map();
+
+        function saveManualOverrides() {
+            if (!currentStore) return;
+            try {
+                localforage.setItem(getStorageKey('manualEditedSys'), Object.fromEntries(manualEditedSys));
+                localforage.setItem(getStorageKey('manualEditedDesc'), Object.fromEntries(manualEditedDesc));
+            } catch (e) {}
+        }
+
+        function clearManualOverrides(persist = true) {
+            manualEditedSys.clear();
+            manualEditedDesc.clear();
+            if (persist && currentStore) {
+                try {
+                    localforage.setItem(getStorageKey('manualEditedSys'), {});
+                    localforage.setItem(getStorageKey('manualEditedDesc'), {});
+                } catch (e) {}
+            }
+        }
+
+        function recoverManualOverridesFromLogs(logsArray) {
+            if (!Array.isArray(logsArray) || logsArray.length === 0) return;
+            const masterCutoffMs = (masterUpdateInfo && masterUpdateInfo.timestamp)
+                ? parseAnyLogTimestampMs(masterUpdateInfo.timestamp)
+                : 0;
+
+            for (let i = 0; i < logsArray.length; i++) {
+                const lg = logsArray[i];
+                if (!lg || !lg.action || !lg.target) continue;
+                const act = String(lg.action).trim().toUpperCase();
+                if (act !== 'EDIT_SYS_UNTALLY' && act !== 'EDIT_DESC_BARANG') continue;
+
+                const sku = cleanSkuValue(lg.target);
+                if (!sku || deletedSkus.has(sku)) continue;
+                const logMs = parseAnyLogTimestampMs(lg.timestamp) || 0;
+                if (masterCutoffMs > 0 && logMs > 0 && logMs < masterCutoffMs) continue;
+
+                if (act === 'EDIT_SYS_UNTALLY') {
+                    const m = String(lg.details || '').match(/->\s*(\d+)/);
+                    if (!m) continue;
+                    const sysVal = parseInt(m[1], 10);
+                    if (isNaN(sysVal) || sysVal < 0) continue;
+                    const prev = manualEditedSys.get(sku);
+                    if (!prev || logMs >= (prev.editedAt || 0)) {
+                        manualEditedSys.set(sku, { sys: sysVal, editedAt: logMs });
+                        if (masterSystem[sku]) masterSystem[sku].sys = sysVal;
+                    }
+                } else if (act === 'EDIT_DESC_BARANG') {
+                    const m = String(lg.details || '').match(/Edit Deskripsi Barang[^:]*:\s*(.+)$/i);
+                    if (!m) continue;
+                    const descVal = String(m[1] || '').trim().toUpperCase();
+                    if (!descVal) continue;
+                    const prev = manualEditedDesc.get(sku);
+                    if (!prev || logMs >= (prev.editedAt || 0)) {
+                        manualEditedDesc.set(sku, { desc: descVal, editedAt: logMs });
+                        if (masterSystem[sku]) masterSystem[sku].desc = descVal;
+                    }
+                }
+            }
+        }
 
         let masterPage = 1, masterSearchQuery = '';
         let scanVisibleLimit = 50, scanSearchQuery = '', unscanRackFilter = '';
@@ -1566,6 +1628,118 @@
                 saveToLocalStorage(true, false);
                 showToast(`Berhasil update ${type === 'scan' ? 'Fisik Scan' : 'Keepstock'} SKU ${sku} menjadi ${val}`, 'success');
             });
+        }
+
+        function secureUpdateSysUntally(inputEl, sku) {
+            sku = cleanSkuValue(sku);
+            let val = parseInt(inputEl.value, 10);
+            if (isNaN(val) || val < 0) val = 0;
+
+            const existingPos = posData.find(p => p && cleanSkuValue(p.sku) === sku);
+            const oldSys = existingPos
+                ? (Number(existingPos.sys) || 0)
+                : (masterSystem[sku] ? (Number(masterSystem[sku].sys) || 0) : 0);
+
+            if (val === oldSys) {
+                inputEl.value = oldSys;
+                return;
+            }
+
+            requestAdminAction(
+                'Otorisasi Edit System',
+                `Masukkan password otorisasi (1) untuk mengubah stok System (Sys) SKU ${sku} dari ${oldSys} menjadi ${val} dan menyesuaikan ke POS.`,
+                () => {
+                    lastLocalEditAt = Date.now();
+                    if (masterSystem[sku]) {
+                        masterSystem[sku].sys = val;
+                    }
+                    if (existingPos) {
+                        existingPos.sys = val;
+                    }
+                    manualEditedSys.set(sku, { sys: val, editedAt: lastLocalEditAt });
+                    saveManualOverrides();
+
+                    rebuildMasterCache();
+                    processToPOS();
+
+                    const updatedPos = posData.find(p => p && cleanSkuValue(p.sku) === sku);
+                    const totalFisik = updatedPos ? updatedPos.fisik : (existingPos ? existingPos.fisik : 0);
+                    const newDif = updatedPos ? updatedPos.dif : (totalFisik - val);
+                    const newStatus = updatedPos ? updatedPos.status : (newDif === 0 ? 'TALLY' : 'UNTALLY');
+
+                    recordActivity(
+                        'EDIT_SYS_UNTALLY',
+                        sku,
+                        `Edit System (Sys) Untally: ${oldSys} -> ${val} (Total Fisik: ${totalFisik}, Selisih: ${newDif > 0 ? '+' + newDif : newDif}, Status: ${newStatus})`,
+                        'ADMIN'
+                    );
+
+                    renderActiveTabUI();
+                    saveToLocalStorage(true, !!masterSystem[sku]);
+
+                    if (newStatus === 'TALLY') {
+                        showToast(`Sys SKU ${sku} diubah menjadi ${val}. Status kini TALLY & otomatis menyesuaikan ke POS!`, 'success');
+                    } else {
+                        showToast(`Sys SKU ${sku} diubah menjadi ${val} (Selisih: ${newDif > 0 ? '+' + newDif : newDif}) & menyesuaikan ke POS.`, 'success');
+                    }
+                },
+                '1'
+            );
+        }
+
+        function secureEditDesc(sku) {
+            sku = cleanSkuValue(sku);
+            if (!sku) return;
+            const existingPos = posData.find(p => p && cleanSkuValue(p.sku) === sku);
+            const currentDesc = manualEditedDesc.has(sku)
+                ? String(manualEditedDesc.get(sku).desc || '').trim()
+                : ((masterSystem[sku] && masterSystem[sku].desc)
+                    ? String(masterSystem[sku].desc).trim()
+                    : ((existingPos && existingPos.desc) ? String(existingPos.desc).trim() : ''));
+            const defaultInput = (currentDesc.toUpperCase() === 'DESKRIPSI TIDAK TERDAFTAR') ? '' : currentDesc;
+
+            setTimeout(() => {
+                openCustomPrompt(
+                    'Ubah Deskripsi Barang',
+                    `Masukkan deskripsi baru untuk SKU ${sku}:`,
+                    defaultInput,
+                    (newVal) => {
+                        if (newVal === null) return;
+                        const cleanDesc = String(newVal || '').trim().toUpperCase();
+                        if (!cleanDesc || cleanDesc === currentDesc.toUpperCase()) return;
+
+                        requestAdminAction(
+                            'Otorisasi Edit Deskripsi',
+                            `Masukkan password otorisasi (1) untuk mengubah Deskripsi SKU ${sku} menjadi "${cleanDesc}" dan menyesuaikan ke POS.`,
+                            () => {
+                                lastLocalEditAt = Date.now();
+                                if (masterSystem[sku]) {
+                                    masterSystem[sku].desc = cleanDesc;
+                                }
+                                if (existingPos) {
+                                    existingPos.desc = cleanDesc;
+                                }
+                                manualEditedDesc.set(sku, { desc: cleanDesc, editedAt: lastLocalEditAt });
+                                saveManualOverrides();
+
+                                for (let i = 0; i < keepstockRowsList.length; i++) {
+                                    if (cleanSkuValue(keepstockRowsList[i].sku) === sku) {
+                                        keepstockRowsList[i].desc = cleanDesc;
+                                    }
+                                }
+
+                                rebuildMasterCache();
+                                processToPOS();
+                                recordActivity('EDIT_DESC_BARANG', sku, `Edit Deskripsi Barang SKU ${sku}: ${cleanDesc}`, 'ADMIN');
+                                renderActiveTabUI();
+                                saveToLocalStorage(true, !!masterSystem[sku]);
+                                showToast(`Deskripsi SKU ${sku} berhasil diubah menjadi "${cleanDesc}".`, 'success');
+                            },
+                            '1'
+                        );
+                    }
+                );
+            }, 50);
         }
 
         function secureEditData(oldSku, field) {
@@ -1981,7 +2155,7 @@
             document.getElementById('adminModalDesc').innerText = desc || 'Masukkan password untuk melanjutkan.';
             const inp = document.getElementById('inputAdminPassword');
             inp.value = '';
-            inp.placeholder = expectedAdminRole === 'DONE_SC' ? 'Password Otorisasi DONE SC' : 'Password Admin';
+            inp.placeholder = expectedAdminRole === 'DONE_SC' ? 'Password Otorisasi' : 'Password Admin';
             document.getElementById('txtAdminPromptError').classList.add('hidden');
             document.getElementById('adminPromptModal').classList.remove('hidden');
             setTimeout(() => inp.focus(), 80);
@@ -2007,7 +2181,7 @@
                 if (typeof cb === 'function') cb();
             } else {
                 const err = document.getElementById('txtAdminPromptError');
-                err.innerText = expectedAdminRole === 'DONE_SC' ? 'Password Otorisasi DONE SC salah!' : 'Password Admin salah!';
+                err.innerText = expectedAdminRole === 'DONE_SC' ? 'Password Otorisasi salah!' : 'Password Admin salah!';
                 err.classList.remove('hidden');
             }
         }
@@ -2409,7 +2583,7 @@
         async function loadFromLocalStorage() {
             if (!currentStore) return;
             try {
-                const [savedRaw, savedMaster, savedPos, savedLogs, savedScanRecords, savedKeepstockMap, savedKeepstockRows, savedDeleted, savedDoneSc, savedImportedFiles, savedLockedTally, savedLockedSnaps, savedMasterUpdateInfo] = await Promise.all([
+                const [savedRaw, savedMaster, savedPos, savedLogs, savedScanRecords, savedKeepstockMap, savedKeepstockRows, savedDeleted, savedDoneSc, savedImportedFiles, savedLockedTally, savedLockedSnaps, savedMasterUpdateInfo, savedManualSys, savedManualDesc] = await Promise.all([
                     localforage.getItem(getStorageKey('rawScanning')),
                     localforage.getItem(getStorageKey('masterSystem')),
                     localforage.getItem(getStorageKey('posData')),
@@ -2422,7 +2596,9 @@
                     localforage.getItem(getStorageKey('importedScanFiles')),
                     localforage.getItem(getStorageKey('lockedTallySkus')),
                     localforage.getItem(getStorageKey('lockedSnapshots')),
-                    localforage.getItem(getStorageKey('masterUpdateInfo'))
+                    localforage.getItem(getStorageKey('masterUpdateInfo')),
+                    localforage.getItem(getStorageKey('manualEditedSys')),
+                    localforage.getItem(getStorageKey('manualEditedDesc'))
                 ]);
                 deletedSkus = Array.isArray(savedDeleted) ? new Set(savedDeleted) : new Set();
                 doneScSkus = Array.isArray(savedDoneSc) ? new Set(savedDoneSc) : new Set();
@@ -2433,6 +2609,10 @@
                 activityLogs = savedLogs || []; rawScanRecords = savedScanRecords || [];
                 keepstockMap = savedKeepstockMap || {}; keepstockRowsList = savedKeepstockRows || [];
                 masterUpdateInfo = (savedMasterUpdateInfo && typeof savedMasterUpdateInfo === 'object') ? savedMasterUpdateInfo : null;
+                manualEditedSys = new Map(Object.entries((savedManualSys && typeof savedManualSys === 'object') ? savedManualSys : {}));
+                manualEditedDesc = new Map(Object.entries((savedManualDesc && typeof savedManualDesc === 'object') ? savedManualDesc : {}));
+                manualEditedSys.forEach((entry, sKey) => { if (masterSystem[sKey] && entry && entry.sys !== undefined) masterSystem[sKey].sys = Number(entry.sys) || 0; });
+                manualEditedDesc.forEach((entry, sKey) => { if (masterSystem[sKey] && entry && entry.desc) masterSystem[sKey].desc = String(entry.desc).trim().toUpperCase(); });
                 if (!masterUpdateInfo && Array.isArray(activityLogs) && activityLogs.length > 0) {
                     extractAndSaveMasterUpdateInfo(activityLogs, currentStore);
                 } else {
@@ -2609,6 +2789,16 @@
                             if (cleanKey) {
                                 cleanMaster[cleanKey] = data.masterSystem[k];
                             }
+                        }
+                        if (!showNotice && manualEditedSys.size > 0) {
+                            manualEditedSys.forEach((entry, sKey) => {
+                                if (cleanMaster[sKey]) cleanMaster[sKey].sys = entry.sys;
+                            });
+                        }
+                        if (!showNotice && manualEditedDesc.size > 0) {
+                            manualEditedDesc.forEach((entry, sKey) => {
+                                if (cleanMaster[sKey]) cleanMaster[sKey].desc = entry.desc;
+                            });
                         }
                         masterSystem = cleanMaster;
                         rebuildMasterCache(); masterUpdated = true;
@@ -2924,6 +3114,14 @@
                     extractAndSaveMasterUpdateInfo(data.recentLogs, currentStore);
                 } else if (!masterUpdateInfo && activityLogs.length > 0) {
                     extractAndSaveMasterUpdateInfo(activityLogs, currentStore);
+                }
+
+                recoverManualOverridesFromLogs(activityLogs);
+                if (manualEditedSys.size > 0 || manualEditedDesc.size > 0) {
+                    manualEditedSys.forEach((entry, sKey) => { if (masterSystem[sKey] && entry && entry.sys !== undefined) masterSystem[sKey].sys = Number(entry.sys) || 0; });
+                    manualEditedDesc.forEach((entry, sKey) => { if (masterSystem[sKey] && entry && entry.desc) masterSystem[sKey].desc = String(entry.desc).trim().toUpperCase(); });
+                    rebuildMasterCache();
+                    saveManualOverrides();
                 }
 
                 sanitizeAndSyncRawScanning();
@@ -3310,12 +3508,17 @@
                 const prevDescValid = (prev.desc && prev.desc !== "DESKRIPSI TIDAK TERDAFTAR") ? prev.desc : "";
                 const prevSysValid = (prev.sys !== undefined && prev.sys !== null && prev.sys !== "") ? Number(prev.sys) : 0;
                 const isPrevDoneSc = doneScSkus.has(sku) || prev.status === "DONE SC" || prev.finalStatus === "DONE SC";
+                const overrideDescObj = manualEditedDesc.get(sku);
+                const overrideSysObj = manualEditedSys.get(sku);
                 const master = hasMaster
                     ? masterSystem[sku]
                     : { desc: prevDescValid || "DESKRIPSI TIDAK TERDAFTAR", sys: prevSysValid, rackMaster: prev.rackMaster || prev.rack || '-' };
-                const sys = (isPrevDoneSc && !hasMaster)
-                    ? prevSysValid
-                    : (isPrevDoneSc && prevSysValid > 0 && Number(master.sys) === 0 ? prevSysValid : (master.sys !== undefined ? Number(master.sys) : prevSysValid));
+                const resolvedDesc = (overrideDescObj && overrideDescObj.desc) ? overrideDescObj.desc : master.desc;
+                const sys = (!isPrevDoneSc && overrideSysObj && overrideSysObj.sys !== undefined)
+                    ? (Number(overrideSysObj.sys) || 0)
+                    : ((isPrevDoneSc && !hasMaster)
+                        ? prevSysValid
+                        : (isPrevDoneSc && prevSysValid > 0 && Number(master.sys) === 0 ? prevSysValid : (master.sys !== undefined ? Number(master.sys) : prevSysValid)));
                 
                 const ksObj = keepstockMap[sku] || { qty: 0, ctns: ['-'] };
                 let keepQty = Number(ksObj.qty) || 0;
@@ -3367,7 +3570,7 @@
                     rack: rack !== '-' ? rack : (master.rackMaster || '-'),
                     rackMaster: master.rackMaster || '-',
                     rackScan: rack !== '-' ? rack : '-',
-                    sku: sku, desc: master.desc, sys: effSys, initialFisik: fisikScan,
+                    sku: sku, desc: resolvedDesc, sys: effSys, initialFisik: fisikScan,
                     fisikScan: fisikScan, keepQty: keepQty, keepCtns: keepCtns,
                     fisik: totalFisik, dif: dif,
                     status: preservedStatus,
@@ -3406,12 +3609,17 @@
                 const hasMaster = masterSystem[sku] !== undefined;
                 const prevDescValid = (prev.desc && prev.desc !== "DESKRIPSI TIDAK TERDAFTAR") ? prev.desc : "";
                 const prevSysValid = (prev.sys !== undefined && prev.sys !== null && prev.sys !== "") ? Number(prev.sys) : 0;
+                const ksOverrideDescObj = manualEditedDesc.get(sku);
+                const ksOverrideSysObj = manualEditedSys.get(sku);
                 const master = hasMaster
                     ? masterSystem[sku]
                     : { desc: prevDescValid || "DESKRIPSI TIDAK TERDAFTAR", sys: prevSysValid, rackMaster: prev.rackMaster || prev.rack || '-' };
-                let effSys = (isItemDoneSc && !hasMaster)
-                    ? prevSysValid
-                    : (isItemDoneSc && prevSysValid > 0 && Number(master.sys) === 0 ? prevSysValid : (master.sys !== undefined ? Number(master.sys) : prevSysValid));
+                const ksResolvedDesc = (ksOverrideDescObj && ksOverrideDescObj.desc) ? ksOverrideDescObj.desc : master.desc;
+                let effSys = (!isItemDoneSc && ksOverrideSysObj && ksOverrideSysObj.sys !== undefined)
+                    ? (Number(ksOverrideSysObj.sys) || 0)
+                    : ((isItemDoneSc && !hasMaster)
+                        ? prevSysValid
+                        : (isItemDoneSc && prevSysValid > 0 && Number(master.sys) === 0 ? prevSysValid : (master.sys !== undefined ? Number(master.sys) : prevSysValid)));
 
                 const snap = lockedSnapshots[sku] || null;
                 const latestChk = parseCheckStr(prev.check3) || parseCheckStr(prev.check2) || parseCheckStr(prev.check1);
@@ -3446,7 +3654,7 @@
                     rack: master.rackMaster || '-',
                     rackMaster: master.rackMaster || '-',
                     rackScan: '-',
-                    sku: sku, desc: master.desc, sys: effSys, initialFisik: fisikScan,
+                    sku: sku, desc: ksResolvedDesc, sys: effSys, initialFisik: fisikScan,
                     fisikScan: fisikScan, keepQty: keepQty, keepCtns: keepCtns,
                     fisik: totalFisik, dif: dif,
                     status: preservedStatus,
@@ -3692,7 +3900,7 @@
                                 ${escapeHtml(item.sku)} ${isLocked ? lockIconHtml : '<i class="fa-solid fa-pencil text-[9px] text-sky-500/50 ml-1 no-print"></i>'}
                             </td>
                             
-                            <td class="p-2 border-r border-slate-800/80 text-slate-200 truncate max-w-[180px] md:max-w-[260px] xl:max-w-[360px] font-medium uppercase" title="${escapeHtml(item.desc)}">${escapeHtml(item.desc)}</td>
+                            <td class="p-2 border-r border-slate-800/80 text-slate-200 truncate max-w-[180px] md:max-w-[260px] xl:max-w-[360px] font-medium uppercase cursor-pointer hover:bg-slate-800" onclick="secureEditDesc('${escapeJsAttr(item.sku)}')" title="${escapeHtml(item.desc)} (Klik untuk Edit Deskripsi)">${escapeHtml(item.desc)} <i class="fa-solid fa-pencil text-[9px] text-slate-500/60 ml-1 no-print"></i></td>
                             <td class="p-2 border-r border-slate-800/80 text-center font-bold text-sky-300">${item.sys}</td>
                             
                             <td class="p-2 border-r border-slate-800/80 text-center">
@@ -3893,14 +4101,14 @@
                                 </button>
                             </div>
 
-                            <div class="text-xs text-slate-200 font-semibold uppercase leading-snug break-words">
-                                ${escapeHtml(item.desc)}
-                            </div>
+                            <button type="button" onclick="secureEditDesc('${escapeJsAttr(item.sku)}')" class="w-full text-left text-xs text-slate-200 font-semibold uppercase leading-snug break-words hover:text-sky-300 active:opacity-75 transition-colors" title="Klik untuk Edit Deskripsi (Password 1)">
+                                ${escapeHtml(item.desc)} <i class="fa-solid fa-pencil text-[9px] text-slate-500 ml-1"></i>
+                            </button>
 
                             <div class="grid grid-cols-4 gap-1.5 bg-[#050914] p-2 rounded-xl border border-slate-800/80 text-center items-center">
                                 <div>
-                                    <span class="block text-[9px] text-slate-400 font-bold uppercase">Sys</span>
-                                    <span class="text-xs font-black text-sky-300">${item.sys}</span>
+                                    <span class="block text-[9px] text-slate-400 font-bold uppercase mb-0.5">Sys</span>
+                                    <input type="number" min="0" onchange="secureUpdateSysUntally(this, '${escapeJsAttr(item.sku)}')" value="${item.sys}" class="w-full px-1 py-1 bg-[#0b1120] border border-slate-700 focus:border-sky-500 rounded-lg text-center text-xs font-bold text-sky-300 outline-none" title="Edit System (Password 1)">
                                 </div>
                                 <div>
                                     <span class="block text-[9px] text-slate-400 font-bold uppercase mb-0.5">Scan</span>
@@ -3988,8 +4196,11 @@
                             <td class="p-2 border border-slate-800 font-mono text-sky-400 font-bold cursor-pointer hover:bg-slate-700" onclick="secureEditData('${escapeJsAttr(item.sku)}', 'sku')" title="Edit SKU">
                                 ${escapeHtml(item.sku)} <i class="fa-solid fa-pencil text-[9px] text-sky-500/50 ml-1 no-print"></i>
                             </td>
-                            <td class="p-2 border border-slate-800 text-slate-200 truncate max-w-[160px] md:max-w-[240px] xl:max-w-[320px] uppercase font-medium" title="${escapeHtml(item.desc)}">${escapeHtml(item.desc)}</td>
-                            <td class="p-2 border border-slate-800 text-center text-sky-300">${item.sys}</td>
+                            <td class="p-2 border border-slate-800 text-slate-200 truncate max-w-[160px] md:max-w-[240px] xl:max-w-[320px] uppercase font-medium cursor-pointer hover:bg-slate-700" onclick="secureEditDesc('${escapeJsAttr(item.sku)}')" title="${escapeHtml(item.desc)} (Klik untuk Edit Deskripsi)">${escapeHtml(item.desc)} <i class="fa-solid fa-pencil text-[9px] text-slate-500/60 ml-1 no-print"></i></td>
+                            <td class="p-2 border border-slate-800 text-center">
+                                <span class="print-only hidden font-bold text-[9px]">${item.sys}</span>
+                                <input type="number" min="0" onchange="secureUpdateSysUntally(this, '${escapeJsAttr(item.sku)}')" value="${item.sys}" class="w-14 px-1 py-1 bg-[#050914] border border-slate-700 focus:border-sky-500 rounded text-center text-xs font-bold text-sky-300 outline-none transition-colors no-print" title="Edit System (Password 1)">
+                            </td>
                             <td class="p-2 border border-slate-800 text-center">
                                 <span class="print-only hidden font-bold text-[9px]">${item.fisikScan}</span>
                                 <input type="number" min="0" onchange="secureUpdateFisikKeepstock(this, '${escapeJsAttr(item.sku)}', 'scan')" value="${item.fisikScan}" class="w-14 px-1 py-1 bg-[#050914] border border-slate-700 focus:border-sky-500 rounded text-center text-xs font-bold text-slate-300 outline-none transition-colors no-print">
@@ -5468,6 +5679,8 @@
             tempCheckInputs = {};
             selectedPosSkus.clear();
             manualEditedKeepstock.clear();
+            manualEditedSys.clear();
+            manualEditedDesc.clear();
             scanIndexMap.clear();
             rawScanRecordsMap.clear();
             masterPage = 1; posPage = 1; untallyPage = 1; scanVisibleLimit = 50; posDoneScDateFilter = ''; unscanRackFilter = '';
@@ -5544,11 +5757,11 @@
         function updateAsyncProgress(current, total, detailsText = '') { const pct = Math.min(100, Math.round((current / Math.max(1, total)) * 100)); const bar = document.getElementById('asyncProgressBar'); const pctText = document.getElementById('asyncProcessPct'); const detText = document.getElementById('asyncProcessDetails'); if (bar) bar.style.width = `${pct}%`; if (pctText) pctText.innerText = `${pct}%`; if (detText) detText.innerText = detailsText || `${current.toLocaleString('id-ID')} / ${total.toLocaleString('id-ID')} baris`; }
         function hideAsyncProgress() { const modal = document.getElementById('asyncProcessingModal'); if (modal) modal.classList.add('hidden'); }
         function setMasterImportMode(mode) { masterImportMode = mode; const btnReplace = document.getElementById('btnModeReplace'); const btnMerge = document.getElementById('btnModeMerge'); if (mode === 'replace') { btnReplace.className = "px-2.5 py-1 rounded-lg font-bold bg-sky-500 text-slate-950 transition-all"; btnMerge.className = "px-2.5 py-1 rounded-lg font-bold text-slate-400 hover:text-white transition-all"; } else { btnMerge.className = "px-2.5 py-1 rounded-lg font-bold bg-sky-500 text-slate-950 transition-all"; btnReplace.className = "px-2.5 py-1 rounded-lg font-bold text-slate-400 hover:text-white transition-all"; } }
-        function clearMasterDataPrompt() { if (masterSkuList.length === 0) { showToast("Data Master sudah kosong.", "info"); return; } requestAdminAction(`Reset Data Master ${currentStore}`, `Masukkan password admin untuk mengosongkan ${masterSkuList.length.toLocaleString('id-ID')} SKU Master lokal:`, async () => { lastLocalEditAt = Date.now(); lastMasterUploadFinishedAt = Date.now(); recordActivity('RESET_MASTER', 'SEMUA_MASTER', `Reset ${masterSkuList.length} SKU Master lokal cabang ${currentStore}`, 'ADMIN'); masterSystem = {}; rebuildMasterCache(); await localforage.setItem(getStorageKey('masterSystem'), masterSystem); processToPOS(); document.getElementById('masterStatusContainer').classList.add('hidden'); renderActiveTabUI(); postMasterKeepstockToBothRoundsAsync({ action: "clearMasterData", storeCode: currentStore }); showToast(`Data Master lokal cabang ${currentStore} telah direset.`, 'warning'); }); }
+        function clearMasterDataPrompt() { if (masterSkuList.length === 0) { showToast("Data Master sudah kosong.", "info"); return; } requestAdminAction(`Reset Data Master ${currentStore}`, `Masukkan password admin untuk mengosongkan ${masterSkuList.length.toLocaleString('id-ID')} SKU Master lokal:`, async () => { lastLocalEditAt = Date.now(); lastMasterUploadFinishedAt = Date.now(); recordActivity('RESET_MASTER', 'SEMUA_MASTER', `Reset ${masterSkuList.length} SKU Master lokal cabang ${currentStore}`, 'ADMIN'); clearManualOverrides(true); masterSystem = {}; rebuildMasterCache(); await localforage.setItem(getStorageKey('masterSystem'), masterSystem); processToPOS(); document.getElementById('masterStatusContainer').classList.add('hidden'); renderActiveTabUI(); postMasterKeepstockToBothRoundsAsync({ action: "clearMasterData", storeCode: currentStore }); showToast(`Data Master lokal cabang ${currentStore} telah direset.`, 'warning'); }); }
         async function processMasterPaste() { const inputEl = document.getElementById('pasteMasterInput'); if (!inputEl) return; const rawText = inputEl.value; if (!rawText || !rawText.trim()) { showToast("Tempelkan data Tarikan POS terlebih dahulu.", "warning"); return; } const lines = rawText.split(/\r?\n/); const { addedCount, updatedCount, rawValidRows } = await parseAndApplyMasterRowsChunked(lines); if (rawValidRows === 0) { showToast("Tidak ditemukan baris SKU yang valid.", "error"); return; } inputEl.value = ''; await finalizeMasterImport(addedCount, updatedCount, rawValidRows); }
         function triggerMasterFileInput() { const el = document.getElementById('hiddenMasterFileInput'); if (el) { el.value = ''; el.click(); } }
         function onMasterFileSelected(e) { const file = e.target.files && e.target.files[0]; if (!file) return; const ext = file.name.split('.').pop().toLowerCase(); const reader = new FileReader(); if (ext === 'xlsx' || ext === 'xls') { if (!ensureXlsxLoaded()) return; reader.onload = async function(evt) { try { const data = new Uint8Array(evt.target.result); const workbook = XLSX.read(data, { type: 'array' }); const firstSheet = workbook.Sheets[workbook.SheetNames[0]]; const rows = XLSX.utils.sheet_to_json(firstSheet, { header: 1, defval: '' }); const { addedCount, updatedCount, rawValidRows } = await parseAndApplyMasterRowsChunked(rows); if (rawValidRows === 0) { showToast("File Excel tidak memiliki baris SKU yang valid.", "error"); return; } await finalizeMasterImport(addedCount, updatedCount, rawValidRows); } catch (err) { showToast(`Gagal membaca file Excel: ${err.message}`, "error"); } }; reader.readAsArrayBuffer(file); } else { reader.onload = async function(evt) { try { const text = evt.target.result || ''; const lines = text.split(/\r?\n/); const { addedCount, updatedCount, rawValidRows } = await parseAndApplyMasterRowsChunked(lines); if (rawValidRows === 0) { showToast("File CSV/TXT tidak memiliki baris SKU yang valid.", "error"); return; } await finalizeMasterImport(addedCount, updatedCount, rawValidRows); } catch (err) { showToast(`Gagal membaca file: ${err.message}`, "error"); } }; reader.readAsText(file); } }
-        async function finalizeMasterImport(addedCount, updatedCount, rawValidRows) { const statusBox = document.getElementById('masterStatusContainer'); if (statusBox) statusBox.classList.remove('hidden'); document.getElementById('masterSummaryDetails').innerHTML = `Baris Tarikan Dibaca: <b>${rawValidRows.toLocaleString('id-ID')} baris</b> | SKU Baru: <b>+${addedCount.toLocaleString('id-ID')}</b> | Multi-Rak Digabung: <b>${updatedCount.toLocaleString('id-ID')}</b> | <b>Total Master: ${masterSkuList.length.toLocaleString('id-ID')} SKU</b> (Total Stok Sys: ${totalMasterSysUnits.toLocaleString('id-ID')} unit)`; masterPage = 1; processToPOS(); renderActiveTabUI(); lookupSkuSystemInfo(); await localforage.setItem(getStorageKey('masterSystem'), masterSystem); await localforage.setItem(getStorageKey('posData'), posData); await uploadMasterInBatches(); }
+        async function finalizeMasterImport(addedCount, updatedCount, rawValidRows) { clearManualOverrides(true); const statusBox = document.getElementById('masterStatusContainer'); if (statusBox) statusBox.classList.remove('hidden'); document.getElementById('masterSummaryDetails').innerHTML = `Baris Tarikan Dibaca: <b>${rawValidRows.toLocaleString('id-ID')} baris</b> | SKU Baru: <b>+${addedCount.toLocaleString('id-ID')}</b> | Multi-Rak Digabung: <b>${updatedCount.toLocaleString('id-ID')}</b> | <b>Total Master: ${masterSkuList.length.toLocaleString('id-ID')} SKU</b> (Total Stok Sys: ${totalMasterSysUnits.toLocaleString('id-ID')} unit)`; masterPage = 1; processToPOS(); renderActiveTabUI(); lookupSkuSystemInfo(); await localforage.setItem(getStorageKey('masterSystem'), masterSystem); await localforage.setItem(getStorageKey('posData'), posData); await uploadMasterInBatches(); }
         function onSearchMasterInput() { if (searchDebounceTimer) clearTimeout(searchDebounceTimer); searchDebounceTimer = setTimeout(() => { const el = document.getElementById('searchMasterInput'); masterSearchQuery = el ? el.value.trim().toLowerCase() : ''; masterPage = 1; renderMasterTable(); }, 120); }
         function changeMasterPage(delta) { masterPage = Math.max(1, masterPage + delta); renderMasterTable(); }
         function renderMasterTable() { renderMasterUpdateInfoBox(); const container = document.getElementById('masterTableContainer'); const countLbl = document.getElementById('lblMasterTableCount'); if (!container) return; if (countLbl) countLbl.innerText = masterSkuList.length.toLocaleString('id-ID'); if (masterSkuList.length === 0) { container.innerHTML = `<p class="text-center py-6 text-xs text-slate-500 italic">Belum ada Data Master dimuat. Silakan tempel Tarikan Data POS atau pilih file di atas.</p>`; return; } let filteredKeys = masterSkuList; if (masterSearchQuery) { filteredKeys = []; for (let i = 0; i < masterSkuList.length; i++) { const sku = masterSkuList[i]; const item = masterSystem[sku]; if (sku.toLowerCase().includes(masterSearchQuery) || (item.desc && item.desc.toLowerCase().includes(masterSearchQuery)) || (item.rackMaster && item.rackMaster.toLowerCase().includes(masterSearchQuery))) { filteredKeys.push(sku); } } } const totalFiltered = filteredKeys.length; const totalPages = Math.max(1, Math.ceil(totalFiltered / MASTER_PAGE_SIZE)); if (masterPage > totalPages) masterPage = totalPages; const startIdx = (masterPage - 1) * MASTER_PAGE_SIZE; const endIdx = Math.min(startIdx + MASTER_PAGE_SIZE, totalFiltered); const htmlBuffer = [`<div class="overflow-x-auto rounded-xl border border-slate-800"><table class="w-full text-left border-collapse text-xs"><thead class="bg-[#060a14] text-slate-400 border-b border-slate-800"><tr><th class="p-2 border-r border-slate-800 text-center w-12">No</th><th class="p-2 border-r border-slate-800 w-32">SKU</th><th class="p-2 border-r border-slate-800 text-center w-24">Rak Master</th><th class="p-2 border-r border-slate-800">Deskripsi Barang</th><th class="p-2 text-center w-20">Sys Qty</th></tr></thead><tbody class="divide-y divide-slate-800/60">`]; if (totalFiltered === 0) { htmlBuffer.push(`<tr><td colspan="5" class="p-4 text-center text-slate-500 italic">Tidak ada SKU Master yang cocok dengan pencarian.</td></tr>`); } else { for (let i = startIdx; i < endIdx; i++) { const sku = filteredKeys[i]; const m = masterSystem[sku]; htmlBuffer.push(`<tr class="hover:bg-slate-900/50"><td class="p-2 border-r border-slate-800/70 text-center text-slate-500">${i + 1}</td><td class="p-2 border-r border-slate-800/70 font-mono font-bold text-sky-400">${escapeHtml(sku)}</td><td class="p-2 border-r border-slate-800/70 text-center font-bold text-amber-300">${escapeHtml(m.rackMaster || '-')}</td><td class="p-2 border-r border-slate-800/70 text-slate-200 truncate max-w-[240px]" title="${escapeHtml(m.desc || '-')}">${escapeHtml(m.desc || '-')}</td><td class="p-2 text-center font-bold text-emerald-400">${m.sys}</td></tr>`); } } htmlBuffer.push(`</tbody></table></div>`); if (totalPages > 1) { htmlBuffer.push(`<div class="flex items-center justify-between pt-2 text-[11px] text-slate-400"><span>Menampilkan ${(startIdx + 1).toLocaleString('id-ID')}–${endIdx.toLocaleString('id-ID')} dari ${totalFiltered.toLocaleString('id-ID')} SKU</span><div class="flex items-center gap-1.5"><button type="button" onclick="changeMasterPage(-1)" ${masterPage <= 1 ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-white font-bold">Prev</button><span class="px-2 font-bold text-sky-400">Hal ${masterPage}/${totalPages}</span><button type="button" onclick="changeMasterPage(1)" ${masterPage >= totalPages ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-white font-bold">Next</button></div></div>`); } container.innerHTML = htmlBuffer.join(''); }
@@ -5789,6 +6002,7 @@
                     }
                 }
 
+                clearManualOverrides(true);
                 masterSystem = cleanMaster;
                 rebuildMasterCache();
                 masterPage = 1;
@@ -6581,7 +6795,7 @@
             }
         }
         async function forceSyncLogsToCloud() { if (pendingLogQueue.length === 0 && activityLogs.length === 0) { showToast("Semua log sudah sinkron dengan Spreadsheet.", "info"); return; } const logsToSend = pendingLogQueue.length > 0 ? [...pendingLogQueue] : activityLogs.slice(0, 50); showToast("Mengirim log aktivitas ke Spreadsheet...", "info"); const success = await postToCloudAsync({ action: "batchLogActivities", storeCode: currentStore, logs: logsToSend }); if (success) { pendingLogQueue = []; showToast(`Log aktivitas cabang ${currentStore} berhasil tersimpan ke sheet LOG_${currentStore}!`, "success"); } else { showToast("Gagal menyimpan log ke Spreadsheet. Akan dicoba ulang otomatis.", "error"); } }
-        function renderActivityLogTable() { const tbody = document.getElementById('listActivityLogBody'); const countLbl = document.getElementById('lblLogCount'); const searchInput = document.getElementById('searchLogInput'); const query = searchInput ? searchInput.value.trim().toLowerCase() : ''; if (countLbl) countLbl.innerText = activityLogs.length.toLocaleString('id-ID'); if (!tbody) return; if (activityLogs.length === 0) { tbody.innerHTML = `<tr><td colspan="5" class="p-6 text-center text-slate-500 italic">Belum ada riwayat aktivitas tercatat untuk cabang ini.</td></tr>`; return; } const filtered = activityLogs.filter(item => { if (logFilterMode === 'MASTER' && !item.action.includes('MASTER') && !item.action.includes('KEEPSTOCK')) return false; if (logFilterMode === 'SCAN' && !item.action.includes('SCAN')) return false; if (logFilterMode === 'UNTALLY' && !item.action.includes('UNTALLY')) return false; if (query) { return item.action.toLowerCase().includes(query) || item.target.toLowerCase().includes(query) || item.details.toLowerCase().includes(query) || item.staff.toLowerCase().includes(query) || item.timestamp.toLowerCase().includes(query); } return true; }); if (filtered.length === 0) { tbody.innerHTML = `<tr><td colspan="5" class="p-6 text-center text-slate-500 italic">Tidak ada log yang cocok dengan filter atau pencarian.</td></tr>`; return; } const badgeStyles = { 'IMPORT_MASTER_PC': 'bg-sky-500/20 text-sky-300 border-sky-500/40', 'IMPORT_MASTER': 'bg-sky-500/20 text-sky-300 border-sky-500/40', 'KEEPSTOCK_UPDATE': 'bg-amber-500/20 text-amber-300 border-amber-500/40', 'RESET_MASTER': 'bg-rose-500/20 text-rose-300 border-rose-500/40', 'SCAN_ITEM': 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40', 'SCAN_UNSCAN': 'bg-rose-500/20 text-rose-300 border-rose-500/40', 'IMPORT_SCAN_TXT': 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40', 'HAPUS_SCAN': 'bg-rose-500/20 text-rose-300 border-rose-500/40', 'RESET_SCAN': 'bg-rose-500/20 text-rose-300 border-rose-500/40', 'VERIFIKASI_UNTALLY': 'bg-amber-500/20 text-amber-300 border-amber-500/40', 'EXPORT_EXCEL': 'bg-purple-500/20 text-purple-300 border-purple-500/40', 'LOGIN_STORE': 'bg-slate-700/50 text-slate-300 border-slate-600' }; const html = filtered.slice(0, 100).map((l, idx) => { const bStyle = badgeStyles[l.action] || 'bg-slate-800 text-slate-300 border-slate-700'; return `<tr class="hover:bg-slate-900/60 transition-colors"><td class="p-2 border-r border-slate-800/80 text-center text-slate-400 whitespace-nowrap text-[10px]">${escapeHtml(l.timestamp)}</td><td class="p-2 border-r border-slate-800/80 text-center whitespace-nowrap"><span class="text-[9px] font-bold px-2 py-0.5 rounded border ${bStyle}">${escapeHtml(l.action)}</span></td><td class="p-2 border-r border-slate-800/80 font-bold text-sky-400 truncate max-w-[120px] whitespace-nowrap" title="${escapeHtml(l.target)}">${escapeHtml(l.target)}</td><td class="p-2 border-r border-slate-800/80 text-slate-200 truncate max-w-[240px]" title="${escapeHtml(l.details)}">${escapeHtml(l.details)}</td><td class="p-2 text-center text-amber-300 font-semibold whitespace-nowrap text-[10px]">${escapeHtml(l.staff || '-')}</td></tr>`; }).join(''); tbody.innerHTML = html; }
+        function renderActivityLogTable() { const tbody = document.getElementById('listActivityLogBody'); const countLbl = document.getElementById('lblLogCount'); const searchInput = document.getElementById('searchLogInput'); const query = searchInput ? searchInput.value.trim().toLowerCase() : ''; if (countLbl) countLbl.innerText = activityLogs.length.toLocaleString('id-ID'); if (!tbody) return; if (activityLogs.length === 0) { tbody.innerHTML = `<tr><td colspan="5" class="p-6 text-center text-slate-500 italic">Belum ada riwayat aktivitas tercatat untuk cabang ini.</td></tr>`; return; } const filtered = activityLogs.filter(item => { if (logFilterMode === 'MASTER' && !item.action.includes('MASTER') && !item.action.includes('KEEPSTOCK')) return false; if (logFilterMode === 'SCAN' && !item.action.includes('SCAN')) return false; if (logFilterMode === 'UNTALLY' && !item.action.includes('UNTALLY')) return false; if (query) { return item.action.toLowerCase().includes(query) || item.target.toLowerCase().includes(query) || item.details.toLowerCase().includes(query) || item.staff.toLowerCase().includes(query) || item.timestamp.toLowerCase().includes(query); } return true; }); if (filtered.length === 0) { tbody.innerHTML = `<tr><td colspan="5" class="p-6 text-center text-slate-500 italic">Tidak ada log yang cocok dengan filter atau pencarian.</td></tr>`; return; } const badgeStyles = { 'IMPORT_MASTER_PC': 'bg-sky-500/20 text-sky-300 border-sky-500/40', 'IMPORT_MASTER': 'bg-sky-500/20 text-sky-300 border-sky-500/40', 'KEEPSTOCK_UPDATE': 'bg-amber-500/20 text-amber-300 border-amber-500/40', 'RESET_MASTER': 'bg-rose-500/20 text-rose-300 border-rose-500/40', 'SCAN_ITEM': 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40', 'SCAN_UNSCAN': 'bg-rose-500/20 text-rose-300 border-rose-500/40', 'IMPORT_SCAN_TXT': 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40', 'HAPUS_SCAN': 'bg-rose-500/20 text-rose-300 border-rose-500/40', 'RESET_SCAN': 'bg-rose-500/20 text-rose-300 border-rose-500/40', 'VERIFIKASI_UNTALLY': 'bg-amber-500/20 text-amber-300 border-amber-500/40', 'EDIT_SYS_UNTALLY': 'bg-sky-500/20 text-sky-300 border-sky-500/40', 'EDIT_DESC_BARANG': 'bg-teal-500/20 text-teal-300 border-teal-500/40', 'EDIT_DATA': 'bg-sky-500/20 text-sky-300 border-sky-500/40', 'EXPORT_EXCEL': 'bg-purple-500/20 text-purple-300 border-purple-500/40', 'LOGIN_STORE': 'bg-slate-700/50 text-slate-300 border-slate-600' }; const html = filtered.slice(0, 100).map((l, idx) => { const bStyle = badgeStyles[l.action] || 'bg-slate-800 text-slate-300 border-slate-700'; return `<tr class="hover:bg-slate-900/60 transition-colors"><td class="p-2 border-r border-slate-800/80 text-center text-slate-400 whitespace-nowrap text-[10px]">${escapeHtml(l.timestamp)}</td><td class="p-2 border-r border-slate-800/80 text-center whitespace-nowrap"><span class="text-[9px] font-bold px-2 py-0.5 rounded border ${bStyle}">${escapeHtml(l.action)}</span></td><td class="p-2 border-r border-slate-800/80 font-bold text-sky-400 truncate max-w-[120px] whitespace-nowrap" title="${escapeHtml(l.target)}">${escapeHtml(l.target)}</td><td class="p-2 border-r border-slate-800/80 text-slate-200 truncate max-w-[240px]" title="${escapeHtml(l.details)}">${escapeHtml(l.details)}</td><td class="p-2 text-center text-amber-300 font-semibold whitespace-nowrap text-[10px]">${escapeHtml(l.staff || '-')}</td></tr>`; }).join(''); tbody.innerHTML = html; }
     </script>
 </body>
 </html>
