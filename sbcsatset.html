@@ -871,6 +871,9 @@
                         <button type="button" onclick="recoverMissingChecksNow()" class="bg-indigo-500/20 hover:bg-indigo-500 hover:text-slate-950 text-indigo-300 text-xs px-3 py-2 sm:py-1.5 rounded-xl border border-indigo-500/40 font-bold transition-all flex items-center gap-1.5" title="Pulihkan data Check 1 / Verify MP / ABM CHECK dari Cloud & Log Aktivitas">
                             <i class="fa-solid fa-clock-rotate-left"></i> <span class="hidden sm:inline">Pulihkan Check</span><span class="sm:hidden">Pulihkan</span>
                         </button>
+                        <button type="button" id="btnExportUntallyExcel" onclick="downloadUntallyToExcel()" class="bg-emerald-500/20 hover:bg-emerald-500 hover:text-slate-950 text-emerald-300 text-xs px-3 py-2 sm:py-1.5 rounded-xl border border-emerald-500/40 font-bold transition-all flex items-center gap-1.5" title="Export data Untally sesuai filter rak aktif ke Excel">
+                            <i class="fa-solid fa-file-excel"></i> <span id="lblExportUntallyBtn">Export Excel</span>
+                        </button>
                         <button onclick="printUntallyReport()" class="bg-slate-800 hover:bg-slate-700 text-amber-400 text-xs px-3 py-2 sm:py-1.5 rounded-xl border border-slate-700/80 font-bold transition-all">
                             <i class="fa-solid fa-print"></i> <span class="hidden sm:inline">Print Semua</span><span class="sm:hidden">Print</span>
                         </button>
@@ -1056,7 +1059,11 @@
         }
 
         function cleanSkuValue(val) {
-            return String(val || '').replace(/[\x00-\x1F\x7F\u200B-\u200D\uFEFF]/g, '').trim();
+            return String(val || '')
+                .replace(/[\x00-\x1F\x7F\u200B-\u200D\uFEFF]/g, '')
+                .trim()
+                .replace(/^\][A-Za-z][0-9]/, '')
+                .trim();
         }
 
         function escapeJsAttr(val) {
@@ -1120,56 +1127,59 @@
             return urls;
         }
 
-        async function postToSpecificUrlAsync(targetUrl, payloadData) {
-            if (!targetUrl) return false;
-            if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+        async function postToSpecificUrlWithMetaAsync(targetUrl, payloadData) {
+            if (!targetUrl) return { ok: false, opaque: false };
+            if (typeof navigator !== 'undefined' && navigator.onLine === false) return { ok: false, opaque: false };
             const bodyStr = JSON.stringify(payloadData);
             try {
-                const res = await window['fet' + 'ch'](targetUrl, {
+                const res = await fetch(targetUrl, {
                     method: 'POST',
                     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
                     body: bodyStr,
                     redirect: 'follow'
                 });
                 if (res && res.ok) {
-                    lastPostWasOpaque = false;
                     try {
                         const txt = await res.text();
                         if (txt) {
                             const parsed = JSON.parse(txt);
                             if (parsed && parsed.status === "error") {
                                 console.warn("Server returned error payload:", parsed.message || txt);
-                                return false;
+                                return { ok: false, opaque: false };
                             }
                         }
                     } catch (parseErr) {
                         // Respons non-JSON tapi HTTP 200 OK tetap dianggap terkirim
                     }
-                    return true;
+                    return { ok: true, opaque: false };
                 }
                 if (res && res.type === 'opaque') {
-                    lastPostWasOpaque = true;
-                    return true;
+                    return { ok: true, opaque: true };
                 }
-                return false;
+                return { ok: false, opaque: false };
             } catch (err) {
                 try {
-                    const resFallback = await window['fet' + 'ch'](targetUrl, {
+                    const resFallback = await fetch(targetUrl, {
                         method: 'POST',
                         mode: 'no-cors',
                         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
                         body: bodyStr
                     });
                     if (resFallback && (resFallback.ok || resFallback.type === 'opaque')) {
-                        lastPostWasOpaque = (resFallback.type === 'opaque');
-                        return true;
+                        return { ok: true, opaque: (resFallback.type === 'opaque') };
                     }
-                    return false;
+                    return { ok: false, opaque: false };
                 } catch (e2) {
-                    console.error("postToSpecificUrlAsync failed:", targetUrl, e2);
-                    return false;
+                    console.error("postToSpecificUrlWithMetaAsync failed:", targetUrl, e2);
+                    return { ok: false, opaque: false };
                 }
             }
+        }
+
+        async function postToSpecificUrlAsync(targetUrl, payloadData) {
+            const res = await postToSpecificUrlWithMetaAsync(targetUrl, payloadData);
+            lastPostWasOpaque = res.opaque;
+            return res.ok;
         }
 
         async function postMasterKeepstockToBothRoundsAsync(payloadData) {
@@ -1481,6 +1491,13 @@
             } catch (e) {}
         }
 
+        function saveManualEditedKeepstock() {
+            if (!currentStore) return;
+            try {
+                localforage.setItem(getStorageKey('manualEditedKeepstock'), Object.fromEntries(manualEditedKeepstock));
+            } catch (e) {}
+        }
+
         function clearManualOverrides(persist = true) {
             manualEditedSys.clear();
             manualEditedDesc.clear();
@@ -1708,6 +1725,7 @@
                 } else if (type === 'keep') {
                     const existingCtns = (keepstockMap[sku] && Array.isArray(keepstockMap[sku].ctns) && keepstockMap[sku].ctns.length > 0) ? keepstockMap[sku].ctns : ['-'];
                     manualEditedKeepstock.set(sku, { qty: val, editedAt: lastLocalEditAt });
+                    saveManualEditedKeepstock();
 
                     // Hapus seluruh baris lama SKU ini di keepstockRowsList agar tidak dobel saat sync
                     keepstockRowsList = keepstockRowsList.filter(r => String(r.sku || '').trim() !== sku);
@@ -1748,7 +1766,7 @@
 
             requestAdminAction(
                 'Otorisasi Edit System',
-                `Masukkan password otorisasi (1) untuk mengubah stok System (Sys) SKU ${sku} dari ${oldSys} menjadi ${val} dan menyesuaikan ke POS.`,
+                `Masukkan password otorisasi untuk mengubah stok System (Sys) SKU ${sku} dari ${oldSys} menjadi ${val} dan menyesuaikan ke POS.`,
                 () => {
                     lastLocalEditAt = Date.now();
                     if (masterSystem[sku]) {
@@ -1812,7 +1830,7 @@
 
                         requestAdminAction(
                             'Otorisasi Edit Deskripsi',
-                            `Masukkan password otorisasi (1) untuk mengubah Deskripsi SKU ${sku} menjadi "${cleanDesc}" dan menyesuaikan ke POS.`,
+                            `Masukkan password otorisasi untuk mengubah Deskripsi SKU ${sku} menjadi "${cleanDesc}" dan menyesuaikan ke POS.`,
                             () => {
                                 lastLocalEditAt = Date.now();
                                 if (masterSystem[sku]) {
@@ -2604,8 +2622,14 @@
             }
         }
 
+        async function postToCloudWithMetaAsync(payloadData) {
+            return postToSpecificUrlWithMetaAsync(getActiveWebAppUrl(), payloadData);
+        }
+
         async function postToCloudAsync(payloadData) {
-            return postToSpecificUrlAsync(getActiveWebAppUrl(), payloadData);
+            const res = await postToCloudWithMetaAsync(payloadData);
+            lastPostWasOpaque = res.opaque;
+            return res.ok;
         }
 
         function buildSaveAllDataPayload(logsToSend = [], forceFull = false) {
@@ -2669,7 +2693,7 @@
             try {
                 const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
                 const tId = controller ? setTimeout(() => controller.abort(), 10000) : null;
-                const res = await window['fet' + 'ch'](`${baseUrl}&t=${Date.now()}`, {
+                const res = await fetch(`${baseUrl}&t=${Date.now()}`, {
                     method: 'GET',
                     redirect: 'follow',
                     signal: controller ? controller.signal : undefined
@@ -2770,10 +2794,13 @@
 
                     // 2. PUSH dengan retry + random jitter agar tidak bentrok saat banyak HP kirim bersamaan
                     let success = false;
+                    let postOpaque = false;
                     const maxAttempts = 3;
                     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
                         if (reqSessionId !== activeSyncSessionId) break;
-                        success = await postToCloudAsync(payloadData);
+                        const postRes = await postToCloudWithMetaAsync(payloadData);
+                        success = postRes.ok;
+                        postOpaque = postRes.opaque;
                         if (success) break;
                         if (attempt < maxAttempts) {
                             const jitterMs = (attempt === 1 ? 750 : 1600) + Math.floor(Math.random() * 850);
@@ -2783,9 +2810,10 @@
 
                     if (reqSessionId !== activeSyncSessionId) break;
                     lastSuccess = success;
+                    lastPostWasOpaque = postOpaque;
 
                     if (success) {
-                        if (!lastPostWasOpaque && payloadData && payloadData.scanDeltas) {
+                        if (!postOpaque && payloadData && payloadData.scanDeltas) {
                             Object.keys(payloadData.scanDeltas).forEach(k => {
                                 const sentDelta = Number(payloadData.scanDeltas[k]) || 0;
                                 if (sentDelta > 0 && pendingScanDeltas.has(k)) {
@@ -2796,10 +2824,10 @@
                             });
                             persistDirtySyncState();
                         }
-                        if (logsToSend.length > 0) {
+                        if (!postOpaque && logsToSend.length > 0) {
                             pendingLogQueue = pendingLogQueue.slice(logsToSend.length);
                         }
-                        if (lastPostWasOpaque && sentDirtySnapshot.size > 0) {
+                        if (postOpaque && sentDirtySnapshot.size > 0) {
                             const touchNow = Date.now();
                             sentDirtySnapshot.forEach((_, sentSku) => {
                                 recentlyTouchedSkus.set(sentSku, touchNow);
@@ -2875,7 +2903,7 @@
                             }
                         }
 
-                        if (lastPostWasOpaque && sentDirtySnapshot.size > 0 && overwrittenSkus.length > 0) {
+                        if (postOpaque && sentDirtySnapshot.size > 0 && overwrittenSkus.length > 0) {
                             // Jalur no-cors belum terkonfirmasi masuk di Spreadsheet -> jangan hapus antrean, retry 4 detik lagi!
                             hasUnpushedLocalChanges = true;
                             persistDirtySyncState();
@@ -2894,7 +2922,7 @@
                         const isTyping = activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT');
                         if (!isTyping) renderActiveTabUI();
 
-                        if (lastPostWasOpaque) {
+                        if (postOpaque) {
                             if (icon) icon.className = "fa-solid fa-cloud-arrow-up text-amber-400";
                             if (label) label.innerText = "Cek Sync";
                             if (Date.now() - lastOpaqueToastAt > 60000) {
@@ -2933,8 +2961,9 @@
 
         async function loadFromLocalStorage() {
             if (!currentStore) return;
+            let savedDirtyQueue = null;
             try {
-                const [savedRaw, savedMaster, savedPos, savedLogs, savedScanRecords, savedKeepstockMap, savedKeepstockRows, savedDeleted, savedDoneSc, savedImportedFiles, savedLockedTally, savedLockedSnaps, savedMasterUpdateInfo, savedManualSys, savedManualDesc, savedDirtyQueue] = await Promise.all([
+                const [savedRaw, savedMaster, savedPos, savedLogs, savedScanRecords, savedKeepstockMap, savedKeepstockRows, savedDeleted, savedDoneSc, savedImportedFiles, savedLockedTally, savedLockedSnaps, savedMasterUpdateInfo, savedManualSys, savedManualDesc, loadedDirtyQueue, savedManualKeepstock] = await Promise.all([
                     localforage.getItem(getStorageKey('rawScanning')),
                     localforage.getItem(getStorageKey('masterSystem')),
                     localforage.getItem(getStorageKey('posData')),
@@ -2950,8 +2979,10 @@
                     localforage.getItem(getStorageKey('masterUpdateInfo')),
                     localforage.getItem(getStorageKey('manualEditedSys')),
                     localforage.getItem(getStorageKey('manualEditedDesc')),
-                    localforage.getItem(getStorageKey('dirtySyncQueue'))
+                    localforage.getItem(getStorageKey('dirtySyncQueue')),
+                    localforage.getItem(getStorageKey('manualEditedKeepstock'))
                 ]);
+                savedDirtyQueue = loadedDirtyQueue;
                 deletedSkus = Array.isArray(savedDeleted) ? new Set(savedDeleted) : new Set();
                 doneScSkus = Array.isArray(savedDoneSc) ? new Set(savedDoneSc) : new Set();
                 lockedTallySkus = Array.isArray(savedLockedTally) ? new Set(savedLockedTally) : new Set();
@@ -2963,6 +2994,7 @@
                 masterUpdateInfo = (savedMasterUpdateInfo && typeof savedMasterUpdateInfo === 'object') ? savedMasterUpdateInfo : null;
                 manualEditedSys = new Map(Object.entries((savedManualSys && typeof savedManualSys === 'object') ? savedManualSys : {}));
                 manualEditedDesc = new Map(Object.entries((savedManualDesc && typeof savedManualDesc === 'object') ? savedManualDesc : {}));
+                manualEditedKeepstock = new Map(Object.entries((savedManualKeepstock && typeof savedManualKeepstock === 'object') ? savedManualKeepstock : {}));
                 manualEditedSys.forEach((entry, sKey) => { if (masterSystem[sKey] && entry && entry.sys !== undefined) masterSystem[sKey].sys = Number(entry.sys) || 0; });
                 manualEditedDesc.forEach((entry, sKey) => { if (masterSystem[sKey] && entry && entry.desc) masterSystem[sKey].desc = String(entry.desc).trim().toUpperCase(); });
                 if (!masterUpdateInfo && Array.isArray(activityLogs) && activityLogs.length > 0) {
@@ -3082,7 +3114,7 @@
             async function fetchFallback() {
                 if (reqSessionId !== activeSyncSessionId || reqStore !== currentStore || reqRound !== currentRound) return;
                 try {
-                    const response = await window['fet' + 'ch'](`${activeUrl}?storeCode=${encodeURIComponent(reqStore)}${skipParam}&t=${Date.now()}`);
+                    const response = await fetch(`${activeUrl}?storeCode=${encodeURIComponent(reqStore)}${skipParam}&t=${Date.now()}`);
                     const data = await response.json();
                     if (!resolved) {
                         resolved = true;
@@ -3248,6 +3280,7 @@
                     lockedSnapshots = {};
                     rawScanRecords = [];
                     manualEditedKeepstock.clear();
+                    saveManualEditedKeepstock();
                     tempCheckInputs = {};
                     selectedPosSkus.clear();
                     saveTempCheckInputs();
@@ -3362,10 +3395,6 @@
                     });
                 }
 
-                if (showNotice) {
-                    rawScanRecords = [];
-                    manualEditedKeepstock.clear();
-                }
                 rebuildScanRecordsMap();
 
                 // SMART MERGE SCANNING (ANTI DATA HILANG / BERKURANG)
@@ -3855,6 +3884,7 @@
             }
 
             manualEditedKeepstock.clear();
+            saveManualEditedKeepstock();
             lastLocalEditAt = Date.now();
             saveDeletedSkus(); keepstockMap = newKeepstockMap; keepstockRowsList = newKeepstockRows;
             const skuKeys = Object.keys(keepstockMap);
@@ -4444,26 +4474,13 @@
             });
         }
 
-        function renderUntallyCards() {
-            const list = document.getElementById('listUntallyCard');
-            if (!list) return;
-
+        function getFilteredSortedUntallyItems(ignoreSearch = false) {
             const allUntally = [];
             for (let i = 0; i < posData.length; i++) {
                 if (posData[i].status === "UNTALLY") { posData[i].globalIndex = i; allUntally.push(posData[i]); }
             }
 
-            const totalUntallyLbl = document.getElementById('lblUntallyTotal');
-            if (totalUntallyLbl) totalUntallyLbl.innerText = allUntally.length.toLocaleString('id-ID');
-
-            if (allUntally.length === 0) {
-                list.innerHTML = `<p class="text-center py-10 text-xs text-emerald-400 font-bold"><i class="fa-solid fa-circle-check text-lg block mb-1"></i> Semua Data TALLY / Terverifikasi Cocok!</p>`;
-                checkVerifyABMStatus();
-                return;
-            }
-
             let filtered = allUntally.slice();
-            
             if (activeRackFilter) {
                 filtered = [];
                 for (let i = 0; i < allUntally.length; i++) {
@@ -4473,9 +4490,9 @@
                         filtered.push(it);
                     }
                 }
-            } 
-            
-            if (untallySearchQuery && !isPrintingUntally) {
+            }
+
+            if (untallySearchQuery && !ignoreSearch) {
                 const searchFiltered = [];
                 for (let i = 0; i < filtered.length; i++) {
                     const it = filtered[i];
@@ -4505,7 +4522,108 @@
                 return String(a.sku || '').localeCompare(String(b.sku || ''), undefined, { numeric: true, sensitivity: 'base' });
             });
 
+            return { allUntally, filtered };
+        }
+
+        function updateUntallyExportButtonUI(filteredCount) {
+            const btn = document.getElementById('btnExportUntallyExcel');
+            const lbl = document.getElementById('lblExportUntallyBtn');
+            if (!btn || !lbl) return;
+            const hasRows = filteredCount > 0;
+            btn.disabled = !hasRows;
+            if (activeRackFilter) {
+                lbl.innerText = `Export ${activeRackFilter} (${filteredCount.toLocaleString('id-ID')})`;
+            } else {
+                lbl.innerText = hasRows ? `Export Excel (${filteredCount.toLocaleString('id-ID')})` : 'Export Excel';
+            }
+            btn.className = hasRows
+                ? "bg-emerald-500/20 hover:bg-emerald-500 hover:text-slate-950 text-emerald-300 text-xs px-3 py-2 sm:py-1.5 rounded-xl border border-emerald-500/40 font-bold transition-all flex items-center gap-1.5 cursor-pointer"
+                : "bg-slate-800 text-slate-500 text-xs px-3 py-2 sm:py-1.5 rounded-xl border border-slate-700/80 font-bold transition-all flex items-center gap-1.5 cursor-not-allowed opacity-60";
+        }
+
+        function downloadUntallyToExcel() {
+            if (!ensureXlsxLoaded()) return;
+            const { filtered } = getFilteredSortedUntallyItems(false);
+            if (filtered.length === 0) {
+                showToast(activeRackFilter ? `Tidak ada data Untally untuk rak ${activeRackFilter}.` : "Tidak ada data Untally untuk diekspor.", "warning");
+                return;
+            }
+
+            const formatCheckCell = (chk) => {
+                const c = parseCheckStr(chk);
+                if (!c) return '-';
+                const t = c.time ? ` | ${c.time}` : '';
+                return `${c.qty} (${c.inspector}${t})`;
+            };
+
+            const now = new Date();
+            const dd = String(now.getDate()).padStart(2, '0');
+            const mm = String(now.getMonth() + 1).padStart(2, '0');
+            const yyyy = now.getFullYear();
+            const todayStr = `${dd}${mm}${yyyy}`;
+
+            const rows = filtered.map((item, idx) => ({
+                "No": idx + 1,
+                "Cabang": currentStore,
+                "Rak Tarikan Data": item.rackMaster || '-',
+                "Rak Scanning": item.rackScan || '-',
+                "SKU": String(item.sku || '').trim(),
+                "Deskripsi Barang": item.desc || 'DESKRIPSI TIDAK TERDAFTAR',
+                "Sys": Number(item.sys) || 0,
+                "Fisik Scan": Number(item.fisikScan) || 0,
+                "Keepstock": Number(item.keepQty) || 0,
+                "No Karton": (item.keepQty > 0 && item.keepCtns && item.keepCtns !== '-') ? item.keepCtns : '-',
+                "Total Fisik": Number(item.fisik) || 0,
+                "Selisih": Number(item.dif) || 0,
+                "Check 1": formatCheckCell(item.check1),
+                "Verify MP": formatCheckCell(item.check2),
+                "ABM CHECK": formatCheckCell(item.check3)
+            }));
+
+            const ws = XLSX.utils.json_to_sheet(rows);
+            const range = XLSX.utils.decode_range(ws['!ref']);
+            for (let R = range.s.r + 1; R <= range.e.r; ++R) {
+                const skuCell = ws[XLSX.utils.encode_cell({ r: R, c: 4 })]; // Kolom E (SKU)
+                if (skuCell) skuCell.t = 's';
+            }
+            ws['!cols'] = [
+                { wch: 5 }, { wch: 8 }, { wch: 15 }, { wch: 15 }, { wch: 16 },
+                { wch: 36 }, { wch: 7 }, { wch: 10 }, { wch: 10 }, { wch: 14 },
+                { wch: 11 }, { wch: 9 }, { wch: 24 }, { wch: 24 }, { wch: 24 }
+            ];
+
+            const wb = XLSX.utils.book_new();
+            const sheetLabel = activeRackFilter ? `UNTALLY_${activeRackFilter}` : `UNTALLY_${currentStore}`;
+            XLSX.utils.book_append_sheet(wb, ws, sheetLabel.slice(0, 31));
+
+            const fileName = activeRackFilter
+                ? `Untally_${currentStore}_Rak_${activeRackFilter}_${todayStr}.xlsx`
+                : `Untally_${currentStore}_Semua_${todayStr}.xlsx`;
+            XLSX.writeFile(wb, fileName);
+
+            const targetTag = activeRackFilter ? `UNTALLY_${currentStore}_${activeRackFilter}` : `UNTALLY_${currentStore}_SEMUA`;
+            recordActivity('EXPORT_EXCEL', targetTag, `Export Excel Untally${activeRackFilter ? ' Rak ' + activeRackFilter : ' (Semua)'} (${filtered.length} SKU)`, 'PETUGAS');
+            showToast(`Berhasil mengunduh ${filtered.length.toLocaleString('id-ID')} SKU Untally${activeRackFilter ? ' Rak ' + activeRackFilter : ''} (${fileName})!`, 'success');
+        }
+
+        function renderUntallyCards() {
+            const list = document.getElementById('listUntallyCard');
+            if (!list) return;
+
+            const { allUntally, filtered } = getFilteredSortedUntallyItems(isPrintingUntally);
+
+            const totalUntallyLbl = document.getElementById('lblUntallyTotal');
+            if (totalUntallyLbl) totalUntallyLbl.innerText = allUntally.length.toLocaleString('id-ID');
+
+            if (allUntally.length === 0) {
+                list.innerHTML = `<p class="text-center py-10 text-xs text-emerald-400 font-bold"><i class="fa-solid fa-circle-check text-lg block mb-1"></i> Semua Data TALLY / Terverifikasi Cocok!</p>`;
+                updateUntallyExportButtonUI(0);
+                checkVerifyABMStatus();
+                return;
+            }
+
             const totalFiltered = filtered.length;
+            updateUntallyExportButtonUI(totalFiltered);
             const pageSize = isPrintingUntally ? Math.max(1, totalFiltered) : UNTALLY_PAGE_SIZE;
             const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
             if (untallyPage > totalPages) untallyPage = totalPages;
@@ -4532,7 +4650,8 @@
                     return `<button type="button" onclick="setUntallyRackFilter('${escapeJsAttr(prefix)}')" class="shrink-0 bg-amber-500/20 hover:bg-amber-400 hover:text-slate-950 text-amber-300 text-[10px] px-2.5 py-1 rounded-lg border border-amber-500/30 transition-all font-bold">${escapeHtml(prefix)}</button>`;
                 }).join('');
                 const clearBtn = activeRackFilter ? `<button type="button" onclick="clearUntallyRackFilter()" class="shrink-0 bg-rose-500/20 hover:bg-rose-500 hover:text-white text-rose-300 text-[10px] px-2.5 py-1 rounded-lg border border-rose-500/30 transition-all font-bold flex items-center gap-1"><i class="fa-solid fa-xmark"></i> Clear</button>` : '';
-                buttonsHtml = `<div class="flex flex-nowrap md:flex-wrap items-center gap-1.5 md:gap-2 overflow-x-auto pb-1.5 mb-2 no-print"><span class="shrink-0 text-[11px] font-bold text-amber-300"><i class="fa-solid fa-filter"></i> Rak:</span>${btnList}${clearBtn}</div>`;
+                const exportRackBtn = activeRackFilter ? `<button type="button" onclick="downloadUntallyToExcel()" class="shrink-0 bg-emerald-500 hover:bg-emerald-400 active:scale-95 text-slate-950 text-[10px] px-3 py-1 rounded-lg border border-emerald-400 transition-all font-black flex items-center gap-1.5 shadow-md shadow-emerald-500/20"><i class="fa-solid fa-file-excel"></i> Export Excel ${escapeHtml(activeRackFilter)} (${totalFiltered.toLocaleString('id-ID')})</button>` : '';
+                buttonsHtml = `<div class="flex flex-nowrap md:flex-wrap items-center gap-1.5 md:gap-2 overflow-x-auto pb-1.5 mb-2 no-print"><span class="shrink-0 text-[11px] font-bold text-amber-300"><i class="fa-solid fa-filter"></i> Rak:</span>${btnList}${clearBtn}${exportRackBtn}</div>`;
             }
 
             const useMobileCards = isMobileUntallyView();
@@ -4574,14 +4693,14 @@
                                 </button>
                             </div>
 
-                            <button type="button" onclick="secureEditDesc('${escapeJsAttr(item.sku)}')" class="w-full text-left text-xs text-slate-200 font-semibold uppercase leading-snug break-words hover:text-sky-300 active:opacity-75 transition-colors" title="Klik untuk Edit Deskripsi (Password 1)">
+                            <button type="button" onclick="secureEditDesc('${escapeJsAttr(item.sku)}')" class="w-full text-left text-xs text-slate-200 font-semibold uppercase leading-snug break-words hover:text-sky-300 active:opacity-75 transition-colors" title="Klik untuk Edit Deskripsi">
                                 ${escapeHtml(item.desc)} <i class="fa-solid fa-pencil text-[9px] text-slate-500 ml-1"></i>
                             </button>
 
                             <div class="grid grid-cols-4 gap-1.5 bg-[#050914] p-2 rounded-xl border border-slate-800/80 text-center items-center">
                                 <div>
                                     <span class="block text-[9px] text-slate-400 font-bold uppercase mb-0.5">Sys</span>
-                                    <input type="number" min="0" onchange="secureUpdateSysUntally(this, '${escapeJsAttr(item.sku)}')" value="${item.sys}" class="w-full px-1 py-1 bg-[#0b1120] border border-slate-700 focus:border-sky-500 rounded-lg text-center text-xs font-bold text-sky-300 outline-none" title="Edit System (Password 1)">
+                                    <input type="number" min="0" onchange="secureUpdateSysUntally(this, '${escapeJsAttr(item.sku)}')" value="${item.sys}" class="w-full px-1 py-1 bg-[#0b1120] border border-slate-700 focus:border-sky-500 rounded-lg text-center text-xs font-bold text-sky-300 outline-none" title="Edit System">
                                 </div>
                                 <div>
                                     <span class="block text-[9px] text-slate-400 font-bold uppercase mb-0.5">Scan</span>
@@ -4672,7 +4791,7 @@
                             <td class="p-2 border border-slate-800 text-slate-200 truncate max-w-[160px] md:max-w-[240px] xl:max-w-[320px] uppercase font-medium cursor-pointer hover:bg-slate-700" onclick="secureEditDesc('${escapeJsAttr(item.sku)}')" title="${escapeHtml(item.desc)} (Klik untuk Edit Deskripsi)">${escapeHtml(item.desc)} <i class="fa-solid fa-pencil text-[9px] text-slate-500/60 ml-1 no-print"></i></td>
                             <td class="p-2 border border-slate-800 text-center">
                                 <span class="print-only hidden font-bold text-[9px]">${item.sys}</span>
-                                <input type="number" min="0" onchange="secureUpdateSysUntally(this, '${escapeJsAttr(item.sku)}')" value="${item.sys}" class="w-14 px-1 py-1 bg-[#050914] border border-slate-700 focus:border-sky-500 rounded text-center text-xs font-bold text-sky-300 outline-none transition-colors no-print" title="Edit System (Password 1)">
+                                <input type="number" min="0" onchange="secureUpdateSysUntally(this, '${escapeJsAttr(item.sku)}')" value="${item.sys}" class="w-14 px-1 py-1 bg-[#050914] border border-slate-700 focus:border-sky-500 rounded text-center text-xs font-bold text-sky-300 outline-none transition-colors no-print" title="Edit System">
                             </td>
                             <td class="p-2 border border-slate-800 text-center">
                                 <span class="print-only hidden font-bold text-[9px]">${item.fisikScan}</span>
@@ -6453,7 +6572,7 @@
                 try {
                     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
                     const timeoutId = controller ? setTimeout(() => controller.abort(), 25000) : null;
-                    const res = await window['fet' + 'ch'](`${endpointUrl}&t=${Date.now()}`, {
+                    const res = await fetch(`${endpointUrl}&t=${Date.now()}`, {
                         method: 'GET',
                         redirect: 'follow',
                         signal: controller ? controller.signal : undefined
@@ -6630,7 +6749,7 @@
                 try {
                     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
                     const timeoutId = controller ? setTimeout(() => controller.abort(), 20000) : null;
-                    const res = await window['fet' + 'ch'](`${endpointUrl}&t=${Date.now()}`, {
+                    const res = await fetch(`${endpointUrl}&t=${Date.now()}`, {
                         method: 'GET',
                         redirect: 'follow',
                         signal: controller ? controller.signal : undefined
@@ -6721,6 +6840,7 @@
                 keepstockMap = preservedMap;
                 keepstockRowsList = preservedRows;
                 manualEditedKeepstock.clear();
+                saveManualEditedKeepstock();
                 recordActivity('KEEPSTOCK_UPDATE', 'RESET_KS', `Reset Keepstock cabang ${currentStore}${keptCount > 0 ? ` (${keptCount} SKU TALLY/DONE SC dipertahankan)` : ''}`, 'ADMIN');
                 processToPOS();
                 renderActiveTabUI();
@@ -6734,8 +6854,8 @@
             });
         }
         
-        function lookupSkuSystemInfo() { const inputEl = document.getElementById('inputSKU'); if (!inputEl) return; const skuInput = inputEl.value.trim(); const qtyEl = document.getElementById('inputQty'); const previewBox = document.getElementById('skuPreviewBox'); const previewName = document.getElementById('previewSkuName'); const previewBadge = document.getElementById('previewSkuBadge'); const displaySys = document.getElementById('displaySysQty'); if (!skuInput) { previewBox.classList.add('hidden'); displaySys.innerText = '0'; if (qtyEl) qtyEl.value = ''; return; } if (qtyEl && !String(qtyEl.value || '').trim()) { qtyEl.value = '1'; } const item = masterSystem[skuInput]; if (item) { previewBox.classList.remove('hidden'); previewName.innerText = item.desc; const ks = keepstockMap[skuInput]; const ksText = ks ? ` | KS: ${ks.qty}` : ''; previewBadge.innerText = `Terdaftar (Rak: ${item.rackMaster || '-'}${ksText})`; previewBadge.className = 'text-[9px] bg-emerald-500/20 text-emerald-400 px-1.5 py-0.5 rounded font-bold border border-emerald-500/30 shrink-0'; displaySys.innerText = item.sys !== undefined ? item.sys : 0; } else { previewBox.classList.remove('hidden'); previewName.innerText = 'DESKRIPSI TIDAK TERDAFTAR (LUAR MASTER)'; previewBadge.innerText = 'Luar Master'; previewBadge.className = 'text-[9px] bg-rose-500/20 text-rose-400 px-1.5 py-0.5 rounded font-bold border border-rose-500/30 shrink-0'; displaySys.innerText = '0'; } }
-        function addScanEntry(e) { e.preventDefault(); const rack = document.getElementById('inputRack').value.trim().toUpperCase(); const sku = document.getElementById('inputSKU').value.trim();
+        function lookupSkuSystemInfo() { const inputEl = document.getElementById('inputSKU'); if (!inputEl) return; const skuInput = cleanSkuValue(inputEl.value); const qtyEl = document.getElementById('inputQty'); const previewBox = document.getElementById('skuPreviewBox'); const previewName = document.getElementById('previewSkuName'); const previewBadge = document.getElementById('previewSkuBadge'); const displaySys = document.getElementById('displaySysQty'); if (!skuInput) { previewBox.classList.add('hidden'); displaySys.innerText = '0'; if (qtyEl) qtyEl.value = ''; return; } if (qtyEl && !String(qtyEl.value || '').trim()) { qtyEl.value = '1'; } const item = masterSystem[skuInput]; if (item) { previewBox.classList.remove('hidden'); previewName.innerText = item.desc; const ks = keepstockMap[skuInput]; const ksText = ks ? ` | KS: ${ks.qty}` : ''; previewBadge.innerText = `Terdaftar (Rak: ${item.rackMaster || '-'}${ksText})`; previewBadge.className = 'text-[9px] bg-emerald-500/20 text-emerald-400 px-1.5 py-0.5 rounded font-bold border border-emerald-500/30 shrink-0'; displaySys.innerText = item.sys !== undefined ? item.sys : 0; } else { previewBox.classList.remove('hidden'); previewName.innerText = 'DESKRIPSI TIDAK TERDAFTAR (LUAR MASTER)'; previewBadge.innerText = 'Luar Master'; previewBadge.className = 'text-[9px] bg-rose-500/20 text-rose-400 px-1.5 py-0.5 rounded font-bold border border-rose-500/30 shrink-0'; displaySys.innerText = '0'; } }
+        function addScanEntry(e) { e.preventDefault(); const rack = document.getElementById('inputRack').value.trim().toUpperCase(); const sku = cleanSkuValue(document.getElementById('inputSKU').value);
         if (deletedSkus.has(sku)) { deletedSkus.delete(sku); saveDeletedSkus(); } const qtyInput = document.getElementById('inputQty'); const qty = parseInt(qtyInput.value) || 0; const timeStr = getCurrentFormattedDate(); if (rack && sku && qty > 0) { const lockedSkus = getLockedSkus(); if (lockedSkus.has(sku)) { showToast(`SKU ${sku} sudah TALLY dan Terkunci! Tidak bisa discan lagi.`, 'warning'); document.getElementById('inputSKU').value = ''; qtyInput.value = ''; lookupSkuSystemInfo(); document.getElementById('inputSKU').focus(); return; } const existingIndex = scanIndexMap.has(sku) ? scanIndexMap.get(sku) : -1; if (existingIndex !== -1) { const existingItem = rawScanning.splice(existingIndex, 1)[0]; const baseQty = Number(existingItem.inputScanQty !== undefined ? existingItem.inputScanQty : existingItem.qty) || 0; markSkuScanDelta(sku, baseQty, qty); existingItem.qty = baseQty + qty; existingItem.inputScanQty = existingItem.qty; existingItem.isPureScan = true; existingItem.scannedAfterCheck = true; existingItem.fromCloudSync = false; existingItem.rack = mergeRackStrings(existingItem.rack, rack); existingItem.scanTime = timeStr; rawScanning.unshift(existingItem); } else { markSkuScanDelta(sku, 0, qty); rawScanning.unshift({ rack, sku, qty, inputScanQty: qty, isPureScan: true, scanTime: timeStr }); } rawScanRecords.unshift({ rack, sku, qty, scanTime: timeStr, lineNo: rawScanRecords.length + 1 }); lastLocalEditAt = Date.now(); rebuildScanRecordsMap(); rebuildScanIndexMap(); recordActivity('SCAN_ITEM', sku, `Scan fisik rak ${rack} (Qty: +${qty})`, 'PETUGAS'); document.getElementById('inputSKU').value = ''; qtyInput.value = ''; lookupSkuSystemInfo(); document.getElementById('inputSKU').focus(); processToPOS(); renderScanHistory(); saveToLocalStorage(true, false); } }
         function setScanViewMode(mode) {
             scanViewMode = mode;
@@ -7299,9 +7419,9 @@
                 recordActivity('IMPORT_MASTER', `${totalSkuCount.toLocaleString('id-ID')} SKU`, `Upload Tarikan Data POS ke Sheet MASTER_${currentStore} berhasil (${totalSkuCount.toLocaleString('id-ID')} SKU, Total Sys: ${totalMasterSysUnits.toLocaleString('id-ID')} unit)`, 'PETUGAS');
                 extractAndSaveMasterUpdateInfo(activityLogs.slice(0, 5), currentStore);
                 const logsToSend = pendingLogQueue.length > 0 ? [...pendingLogQueue] : [];
-                const syncAllOk = await postToCloudAsync(buildSaveAllDataPayload(logsToSend));
-                if (!syncAllOk) throw new Error("Gagal menyinkronkan ringkasan POS & Log ke Cloud");
-                if (logsToSend.length > 0) pendingLogQueue = pendingLogQueue.slice(logsToSend.length);
+                const syncAllRes = await postToCloudWithMetaAsync(buildSaveAllDataPayload(logsToSend));
+                if (!syncAllRes.ok) throw new Error("Gagal menyinkronkan ringkasan POS & Log ke Cloud");
+                if (!syncAllRes.opaque && logsToSend.length > 0) pendingLogQueue = pendingLogQueue.slice(logsToSend.length);
                 lastMasterUploadFinishedAt = Date.now();
                 if (icon) icon.className = "fa-solid fa-cloud-check text-emerald-400";
                 if (label) label.innerText = "Live Sync";
