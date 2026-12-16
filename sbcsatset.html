@@ -3,14 +3,14 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
-    <meta http-equiv="Pragma" content="no-cache">
-    <meta http-equiv="Expires" content="0">
+    <meta http-equiv="Cache-Control" content="no-cache, must-revalidate">
     <title>SBC SATSET v2.6 Mobile — Fast Stock Take</title>
     <!-- Tailwind CSS -->
     <script src="https://cdn.tailwindcss.com"></script>
     <!-- SheetJS for Excel Import & Export -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+    <!-- ExcelJS v4.4.0 for ERP Stock Correction Export (Formula & Dropdown) -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.4.0/exceljs.min.js"></script>
     <!-- FontAwesome Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <!-- LocalForage for Offline IndexedDB Storage -->
@@ -1231,7 +1231,8 @@
                         localforage.setItem(getStorageKey('doneScSkus'), []),
                         localforage.setItem(getStorageKey('lockedTallySkus'), []),
                         localforage.setItem(getStorageKey('lockedSnapshots'), {}),
-                        localforage.setItem(getStorageKey('importedScanFiles'), [])
+                        localforage.setItem(getStorageKey('importedScanFiles'), []),
+                        localforage.setItem(getStorageKey('pendingLogQueue'), [])
                     ]);
                 } catch (e) {}
             }
@@ -1423,18 +1424,31 @@
         let dirtyLocalAbsoluteSkus = new Set();
         let dirtyBaseCloudQty = new Map();
         let pendingScanDeltas = new Map(); // sku -> tambahan qty scan baru dari HP ini yang belum masuk server
+        let pendingSyncId = ''; // syncId stabil untuk retry/no-cors agar server tidak menghitung 2x (anti-double)
+        let lastTransmittedSyncId = '';
+        let sentUnconfirmedDeltaSkus = new Set(); // sku yang sudah dikirim via no-cors/timeout tapi belum terkonfirmasi server
         let recentlyTouchedSkus = new Map(); // sku -> timestampMs (proteksi anti-hapus lokal 90 detik)
         const RECENT_TOUCH_GUARD_MS = 90000;
 
         function markSkuScanDelta(sku, prevQtyBeforeAdd = 0, addedDelta = 0) {
             const clean = cleanSkuValue(sku);
             if (!clean) return;
-            if (!dirtyLocalAbsoluteSkus.has(clean) && !dirtyBaseCloudQty.has(clean)) {
-                dirtyBaseCloudQty.set(clean, Math.max(0, Number(prevQtyBeforeAdd) || 0));
+            if (pendingSyncId && pendingSyncId === lastTransmittedSyncId) {
+                pendingSyncId = '';
             }
-            const addNum = Math.max(0, Number(addedDelta) || 0);
-            if (addNum > 0 && !dirtyLocalAbsoluteSkus.has(clean)) {
-                pendingScanDeltas.set(clean, (pendingScanDeltas.get(clean) || 0) + addNum);
+            if (sentUnconfirmedDeltaSkus.has(clean)) {
+                // SKU pernah terkirim tanpa konfirmasi server: pakai mode absolute agar server tidak menjumlahkan 2x
+                dirtyBaseCloudQty.delete(clean);
+                pendingScanDeltas.delete(clean);
+                dirtyLocalAbsoluteSkus.add(clean);
+            } else {
+                if (!dirtyLocalAbsoluteSkus.has(clean) && !dirtyBaseCloudQty.has(clean)) {
+                    dirtyBaseCloudQty.set(clean, Math.max(0, Number(prevQtyBeforeAdd) || 0));
+                }
+                const addNum = Math.max(0, Number(addedDelta) || 0);
+                if (addNum > 0 && !dirtyLocalAbsoluteSkus.has(clean)) {
+                    pendingScanDeltas.set(clean, (pendingScanDeltas.get(clean) || 0) + addNum);
+                }
             }
             dirtyLocalSkus.add(clean);
             recentlyTouchedSkus.set(clean, Date.now());
@@ -1445,8 +1459,12 @@
         function markSkuAbsoluteDirty(sku) {
             const clean = cleanSkuValue(sku);
             if (!clean) return;
+            if (pendingSyncId && pendingSyncId === lastTransmittedSyncId) {
+                pendingSyncId = '';
+            }
             dirtyBaseCloudQty.delete(clean);
             pendingScanDeltas.delete(clean);
+            sentUnconfirmedDeltaSkus.delete(clean);
             dirtyLocalAbsoluteSkus.add(clean);
             dirtyLocalSkus.add(clean);
             recentlyTouchedSkus.set(clean, Date.now());
@@ -1469,18 +1487,23 @@
                     dirtyLocalAbsoluteSkus: Array.from(dirtyLocalAbsoluteSkus),
                     dirtyBaseCloudQty: Object.fromEntries(dirtyBaseCloudQty),
                     pendingScanDeltas: Object.fromEntries(pendingScanDeltas),
+                    pendingSyncId: pendingSyncId || '',
+                    sentUnconfirmedDeltaSkus: Array.from(sentUnconfirmedDeltaSkus),
                     hasUnpushedLocalChanges: hasUnpushedLocalChanges || dirtyLocalSkus.size > 0 || pendingScanDeltas.size > 0
                 });
             } catch (e) {}
         }
 
-        function clearDirtySyncState() {
+        function clearDirtySyncState(persist = true) {
             dirtyLocalSkus.clear();
             dirtyLocalAbsoluteSkus.clear();
             dirtyBaseCloudQty.clear();
             pendingScanDeltas.clear();
+            pendingSyncId = '';
+            lastTransmittedSyncId = '';
+            sentUnconfirmedDeltaSkus.clear();
             hasUnpushedLocalChanges = false;
-            persistDirtySyncState();
+            if (persist) persistDirtySyncState();
         }
 
         function saveManualOverrides() {
@@ -1498,13 +1521,22 @@
             } catch (e) {}
         }
 
-        function clearManualOverrides(persist = true) {
-            manualEditedSys.clear();
-            manualEditedDesc.clear();
+        function clearManualOverrides(persist = true, preserveCloudPos = false) {
+            if (preserveCloudPos) {
+                manualEditedSys.forEach((entry, sKey) => {
+                    if (!entry || !entry.fromCloudPos) manualEditedSys.delete(sKey);
+                });
+                manualEditedDesc.forEach((entry, sKey) => {
+                    if (!entry || !entry.fromCloudPos) manualEditedDesc.delete(sKey);
+                });
+            } else {
+                manualEditedSys.clear();
+                manualEditedDesc.clear();
+            }
             if (persist && currentStore) {
                 try {
-                    localforage.setItem(getStorageKey('manualEditedSys'), {});
-                    localforage.setItem(getStorageKey('manualEditedDesc'), {});
+                    localforage.setItem(getStorageKey('manualEditedSys'), Object.fromEntries(manualEditedSys));
+                    localforage.setItem(getStorageKey('manualEditedDesc'), Object.fromEntries(manualEditedDesc));
                 } catch (e) {}
             }
         }
@@ -1515,10 +1547,12 @@
                 : 0;
             if (masterCutoffMs <= 0) return;
             manualEditedSys.forEach((entry, sKey) => {
+                if (entry && entry.fromCloudPos) return; // Edit dari POS_Store kebal terhadap Master baru
                 const ts = entry && entry.editedAt ? Number(entry.editedAt) : 0;
                 if (ts > 0 && ts < masterCutoffMs) manualEditedSys.delete(sKey);
             });
             manualEditedDesc.forEach((entry, sKey) => {
+                if (entry && entry.fromCloudPos) return; // Edit dari POS_Store kebal terhadap Master baru
                 const ts = entry && entry.editedAt ? Number(entry.editedAt) : 0;
                 if (ts > 0 && ts < masterCutoffMs) manualEditedDesc.delete(sKey);
             });
@@ -1635,10 +1669,13 @@
 
             const toast = document.createElement('div');
             toast.className = `p-3.5 rounded-2xl border shadow-xl backdrop-blur-md text-xs font-semibold flex items-start gap-2.5 transition-all duration-300 pointer-events-auto ${colors[type] || colors.info}`;
-            toast.innerHTML = `
-                <i class="fa-solid ${icons[type] || icons.info} text-sm mt-0.5 shrink-0"></i>
-                <div class="flex-1 leading-relaxed">${message}</div>
-            `;
+            const iconEl = document.createElement('i');
+            iconEl.className = `fa-solid ${icons[type] || icons.info} text-sm mt-0.5 shrink-0`;
+            const msgEl = document.createElement('div');
+            msgEl.className = 'flex-1 leading-relaxed whitespace-pre-line';
+            msgEl.textContent = String(message ?? '');
+            toast.appendChild(iconEl);
+            toast.appendChild(msgEl);
             container.appendChild(toast);
 
             setTimeout(() => {
@@ -2192,15 +2229,19 @@
                 // 5. Simpan lokal tanpa double-schedule push
                 await saveToLocalStorage(false, false, true);
 
-                // 6. Kirim sinyal hapus & sinkronkan satu kali ke Google Apps Script putaran aktif
-                await postToCloudAsync({
+                // 6. Kirim sinyal hapus ke Google Apps Script putaran aktif (tanpa double POST bila sukses terkonfirmasi)
+                const delBatchRes = await postToCloudWithMetaAsync({
                     action: "deleteBatchSku",
                     storeCode: currentStore,
                     skuList: cleanSkus,
                     deletedSkus: Array.from(deletedSkus),
                     updatedAt: new Date().toISOString()
                 });
-                uploadAllDataToCloud();
+                cleanSkus.forEach(s => { dirtyLocalSkus.delete(s); dirtyLocalAbsoluteSkus.delete(s); pendingScanDeltas.delete(s); });
+                persistDirtySyncState();
+                if (!delBatchRes.ok || delBatchRes.opaque || dirtyLocalSkus.size > 0) {
+                    uploadAllDataToCloud();
+                }
 
                 hideAsyncProgress();
                 closeBatchDeleteModal();
@@ -2257,15 +2298,18 @@
                 // 5. Simpan lokal tanpa double-schedule push
                 await saveToLocalStorage(false, false, true);
 
-                // 6. Kirim perintah hapus langsung ke Cloud putaran aktif lalu sync satu kali
-                await postToCloudAsync({
+                // 6. Kirim perintah hapus langsung ke Cloud putaran aktif (tanpa double POST bila sukses terkonfirmasi)
+                const delPosRes = await postToCloudWithMetaAsync({
                     action: "deleteSku",
                     storeCode: currentStore,
                     sku: targetSku,
                     deletedSkus: Array.from(deletedSkus),
                     updatedAt: new Date().toISOString()
                 });
-                uploadAllDataToCloud();
+                if (targetSku) { dirtyLocalSkus.delete(targetSku); dirtyLocalAbsoluteSkus.delete(targetSku); pendingScanDeltas.delete(targetSku); persistDirtySyncState(); }
+                if (!delPosRes.ok || delPosRes.opaque || dirtyLocalSkus.size > 0) {
+                    uploadAllDataToCloud();
+                }
 
                 recordActivity('HAPUS_SKU_POS', labelText, `Hapus permanen akumulasi SKU ${labelText} dari POS & Cloud.`, 'ADMIN');
                 showToast(`Data ${labelText} berhasil dihapus dari POS dan Cloud.`, 'success');
@@ -2325,6 +2369,11 @@
             return `${day}/${month}/${year} ${hours}:${minutes}:${seconds}`;
         }
 
+        function savePendingLogQueue() {
+            if (!currentStore) return;
+            try { localforage.setItem(getStorageKey('pendingLogQueue'), pendingLogQueue); } catch (e) {}
+        }
+
         function recordActivity(action, target, details, staff = '') {
             const logItem = {
                 timestamp: getCurrentFormattedDate(),
@@ -2337,7 +2386,9 @@
             activityLogs.unshift(logItem);
             if (activityLogs.length > 500) activityLogs.pop();
             pendingLogQueue.push(logItem);
+            if (pendingLogQueue.length > 500) pendingLogQueue = pendingLogQueue.slice(-500);
             try { localforage.setItem(getStorageKey('activityLogs'), activityLogs); } catch (e) {}
+            savePendingLogQueue();
             if (document.getElementById('activityLogModal') && !document.getElementById('activityLogModal').classList.contains('hidden')) {
                 renderActivityLogTable();
             }
@@ -2666,7 +2717,11 @@
                     scanDeltasPayload[k] = n;
                 }
             });
-            const syncId = `${DEVICE_ID}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+            if (!pendingSyncId) {
+                pendingSyncId = `${DEVICE_ID}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+                persistDirtySyncState();
+            }
+            const syncId = pendingSyncId;
 
             return {
                 action: "saveAllData",
@@ -2791,6 +2846,7 @@
                     const sentVersion = localMutationVersion;
                     const logsToSend = pendingLogQueue.length > 0 ? [...pendingLogQueue] : [];
                     const payloadData = buildSaveAllDataPayload(logsToSend);
+                    lastTransmittedSyncId = (payloadData && payloadData.syncId) ? payloadData.syncId : '';
 
                     // 2. PUSH dengan retry + random jitter agar tidak bentrok saat banyak HP kirim bersamaan
                     let success = false;
@@ -2826,6 +2882,13 @@
                         }
                         if (!postOpaque && logsToSend.length > 0) {
                             pendingLogQueue = pendingLogQueue.slice(logsToSend.length);
+                            savePendingLogQueue();
+                        }
+                        if (postOpaque && payloadData && payloadData.scanDeltas) {
+                            Object.keys(payloadData.scanDeltas).forEach(k => {
+                                if ((Number(payloadData.scanDeltas[k]) || 0) > 0) sentUnconfirmedDeltaSkus.add(k);
+                            });
+                            persistDirtySyncState();
                         }
                         if (postOpaque && sentDirtySnapshot.size > 0) {
                             const touchNow = Date.now();
@@ -2836,8 +2899,11 @@
 
                         // 3. POST-PUSH VERIFY & AUTO-RECONCILE (Anti-Hilang jika 2+ HP tabrakan di detik yang sama)
                         let overwrittenSkus = [];
+                        let verifyCloudSucceeded = false;
                         if (sentDirtySnapshot.size > 0 && reconcileAttempt < 2) {
-                            const verifyWaitMs = 1100 + Math.floor(Math.random() * 900);
+                            const verifyWaitMs = sentDirtySnapshot.size > 30
+                                ? (2600 + Math.floor(Math.random() * 1000))
+                                : (1100 + Math.floor(Math.random() * 900));
                             await new Promise(r => setTimeout(r, verifyWaitMs));
                             if (reqSessionId !== activeSyncSessionId || reqStore !== currentStore || reqRound !== currentRound) break;
 
@@ -2845,6 +2911,7 @@
                             if (reqSessionId !== activeSyncSessionId || reqStore !== currentStore || reqRound !== currentRound) break;
 
                             if (verifyCloud && (verifyCloud.status === "success" || verifyCloud.rawScanning || verifyCloud.posData)) {
+                                verifyCloudSucceeded = true;
                                 const cloudScanQtyMap = new Map();
                                 const cloudScanArr = Array.isArray(verifyCloud.rawScanning) ? verifyCloud.rawScanning : [];
                                 for (let i = 0; i < cloudScanArr.length; i++) {
@@ -2858,6 +2925,7 @@
                                 }
                                 const cloudDelSet = new Set(Array.isArray(verifyCloud.deletedSkus) ? verifyCloud.deletedSkus.map(s => cleanSkuValue(s)).filter(Boolean) : []);
 
+                                const confirmedSkus = [];
                                 sentDirtySnapshot.forEach((exp, dSku) => {
                                     if (cloudDelSet.has(dSku) || deletedSkus.has(dSku)) return;
                                     if (!cloudScanQtyMap.has(dSku)) {
@@ -2870,9 +2938,24 @@
                                             overwrittenSkus.push(dSku);
                                         } else if (exp.isAbsolute && cQ !== exp.qty) {
                                             overwrittenSkus.push(dSku);
+                                        } else {
+                                            confirmedSkus.push(dSku);
                                         }
                                     }
                                 });
+
+                                // Bersihkan antrean delta untuk SKU yang SUDAH terkonfirmasi masuk di Spreadsheet agar tidak pernah dijumlahkan 2x
+                                if (confirmedSkus.length > 0) {
+                                    for (let c = 0; c < confirmedSkus.length; c++) {
+                                        const cSku = confirmedSkus[c];
+                                        pendingScanDeltas.delete(cSku);
+                                        dirtyBaseCloudQty.delete(cSku);
+                                        dirtyLocalSkus.delete(cSku);
+                                        dirtyLocalAbsoluteSkus.delete(cSku);
+                                        sentUnconfirmedDeltaSkus.delete(cSku);
+                                    }
+                                    persistDirtySyncState();
+                                }
 
                                 if (overwrittenSkus.length > 0) {
                                     // Gabungkan data HP lain dari Cloud, lalu pastikan data HP ini tetap utuh sebelum push ulang
@@ -2903,7 +2986,7 @@
                             }
                         }
 
-                        if (postOpaque && sentDirtySnapshot.size > 0 && overwrittenSkus.length > 0) {
+                        if (postOpaque && sentDirtySnapshot.size > 0 && (!verifyCloudSucceeded || overwrittenSkus.length > 0)) {
                             // Jalur no-cors belum terkonfirmasi masuk di Spreadsheet -> jangan hapus antrean, retry 4 detik lagi!
                             hasUnpushedLocalChanges = true;
                             persistDirtySyncState();
@@ -2934,6 +3017,12 @@
                             if (label) label.innerText = "Live Sync";
                         }
                     } else {
+                        if (payloadData && payloadData.scanDeltas) {
+                            Object.keys(payloadData.scanDeltas).forEach(k => {
+                                if ((Number(payloadData.scanDeltas[k]) || 0) > 0) sentUnconfirmedDeltaSkus.add(k);
+                            });
+                            persistDirtySyncState();
+                        }
                         hasUnpushedLocalChanges = true;
                         if (icon) icon.className = "fa-solid fa-triangle-exclamation text-rose-400";
                         if (label) label.innerText = "Retry...";
@@ -2963,11 +3052,12 @@
             if (!currentStore) return;
             let savedDirtyQueue = null;
             try {
-                const [savedRaw, savedMaster, savedPos, savedLogs, savedScanRecords, savedKeepstockMap, savedKeepstockRows, savedDeleted, savedDoneSc, savedImportedFiles, savedLockedTally, savedLockedSnaps, savedMasterUpdateInfo, savedManualSys, savedManualDesc, loadedDirtyQueue, savedManualKeepstock] = await Promise.all([
+                const [savedRaw, savedMaster, savedPos, savedLogs, savedPendingLogs, savedScanRecords, savedKeepstockMap, savedKeepstockRows, savedDeleted, savedDoneSc, savedImportedFiles, savedLockedTally, savedLockedSnaps, savedMasterUpdateInfo, savedManualSys, savedManualDesc, loadedDirtyQueue, savedManualKeepstock] = await Promise.all([
                     localforage.getItem(getStorageKey('rawScanning')),
                     localforage.getItem(getStorageKey('masterSystem')),
                     localforage.getItem(getStorageKey('posData')),
                     localforage.getItem(getStorageKey('activityLogs')),
+                    localforage.getItem(getStorageKey('pendingLogQueue')),
                     localforage.getItem(getStorageKey('rawScanRecords')),
                     localforage.getItem(getStorageKey('keepstockMap')),
                     localforage.getItem(getStorageKey('keepstockRows')),
@@ -2989,7 +3079,7 @@
                 lockedSnapshots = (savedLockedSnaps && typeof savedLockedSnaps === 'object') ? savedLockedSnaps : {};
                 importedScanFiles = Array.isArray(savedImportedFiles) ? savedImportedFiles : [];
                 rawScanning = savedRaw || []; masterSystem = savedMaster || {}; posData = savedPos || [];
-                activityLogs = savedLogs || []; rawScanRecords = savedScanRecords || [];
+                activityLogs = savedLogs || []; pendingLogQueue = Array.isArray(savedPendingLogs) ? savedPendingLogs : []; rawScanRecords = savedScanRecords || [];
                 keepstockMap = savedKeepstockMap || {}; keepstockRowsList = savedKeepstockRows || [];
                 masterUpdateInfo = (savedMasterUpdateInfo && typeof savedMasterUpdateInfo === 'object') ? savedMasterUpdateInfo : null;
                 manualEditedSys = new Map(Object.entries((savedManualSys && typeof savedManualSys === 'object') ? savedManualSys : {}));
@@ -3029,12 +3119,14 @@
                 dirtyLocalAbsoluteSkus = new Set(Array.isArray(savedDirtyQueue.dirtyLocalAbsoluteSkus) ? savedDirtyQueue.dirtyLocalAbsoluteSkus : []);
                 dirtyBaseCloudQty = new Map(Object.entries(savedDirtyQueue.dirtyBaseCloudQty || {}).map(([k, v]) => [k, Number(v) || 0]));
                 pendingScanDeltas = new Map(Object.entries(savedDirtyQueue.pendingScanDeltas || {}).map(([k, v]) => [k, Number(v) || 0]));
+                pendingSyncId = typeof savedDirtyQueue.pendingSyncId === 'string' ? savedDirtyQueue.pendingSyncId : '';
+                sentUnconfirmedDeltaSkus = new Set(Array.isArray(savedDirtyQueue.sentUnconfirmedDeltaSkus) ? savedDirtyQueue.sentUnconfirmedDeltaSkus : []);
                 hasUnpushedLocalChanges = Boolean(savedDirtyQueue.hasUnpushedLocalChanges || dirtyLocalSkus.size > 0 || pendingScanDeltas.size > 0);
                 if (hasUnpushedLocalChanges) lastLocalEditAt = Date.now();
             }
             processToPOS();
             if (fixedOnLoad > 0) saveToLocalStorage(true, false);
-            else if (hasUnpushedLocalChanges || dirtyLocalSkus.size > 0 || pendingScanDeltas.size > 0) {
+            else if (hasUnpushedLocalChanges || dirtyLocalSkus.size > 0 || pendingScanDeltas.size > 0 || pendingLogQueue.length > 0) {
                 setTimeout(() => { uploadAllDataToCloud(); }, 1200);
             }
             renderActiveTabUI();
@@ -3315,6 +3407,8 @@
                 }
                 const cloudPosSysOverrides = new Map();
                 const cloudPosRevertedToMaster = new Map();
+                const cloudPosDescOverrides = new Map();
+                const cloudPosDescRevertedToMaster = new Map();
                 const cloudPosSysMismatchSkus = new Set();
                 if (Array.isArray(data.posData)) {
                     for (let i = 0; i < data.posData.length; i++) {
@@ -3466,7 +3560,20 @@
                                     }
                                 } else if (isLocalDelta) {
                                     const baseQty = dirtyBaseCloudQty.get(sku);
-                                    if (cQty > baseQty) {
+                                    if (sentUnconfirmedDeltaSkus.has(sku) || (lastPostWasOpaque && cQty === lQty)) {
+                                        // Upload dari HP ini sebelumnya terkirim via no-cors/timeout (belum terkonfirmasi).
+                                        // Jangan tambahkan lagi (anti 2x/double): jika Cloud sudah >= angka lokal, anggap terkonfirmasi.
+                                        if (cQty >= lQty) {
+                                            exist.qty = cQty;
+                                            exist.inputScanQty = cQty;
+                                            exist.isPureScan = true;
+                                            exist.fromCloudSync = true;
+                                            dirtyBaseCloudQty.delete(sku);
+                                            pendingScanDeltas.delete(sku);
+                                            dirtyLocalSkus.delete(sku);
+                                            sentUnconfirmedDeltaSkus.delete(sku);
+                                        }
+                                    } else if (cQty > baseQty) {
                                         const cloudExtra = cQty - baseQty;
                                         exist.qty = lQty + cloudExtra;
                                         exist.inputScanQty = exist.qty;
@@ -3541,24 +3648,44 @@
                             posData.push(pItem);
                             localPosMap.set(cSku, pItem);
                         }
-                        const cloudDesc = String(cP.desc || cP.DESKRIPSI || '').trim();
-                        if (cloudDesc && cloudDesc !== "DESKRIPSI TIDAK TERDAFTAR" && (!pItem.desc || pItem.desc === "DESKRIPSI TIDAK TERDAFTAR")) {
-                            pItem.desc = cloudDesc;
+                        const cloudDesc = String(cP.desc || cP.DESKRIPSI || '').trim().toUpperCase();
+                        if (cloudDesc && cloudDesc !== "DESKRIPSI TIDAK TERDAFTAR") {
+                            const isLocalEditingDescSku = !showNotice && dirtyLocalSkus.has(cSku);
+                            const masterDescVal = masterSystem[cSku] ? String(masterSystem[cSku].desc || '').trim().toUpperCase() : '';
+                            if (showNotice || !isLocalEditingDescSku) {
+                                if (!doneScSkus.has(cSku) && cP.status !== "DONE SC" && cP.finalStatus !== "DONE SC") {
+                                    if (!masterDescVal || masterDescVal !== cloudDesc) {
+                                        pItem.desc = cloudDesc;
+                                        cloudPosDescOverrides.set(cSku, cloudDesc);
+                                    } else if (showNotice) {
+                                        pItem.desc = cloudDesc;
+                                        cloudPosDescRevertedToMaster.set(cSku, cloudDesc);
+                                    }
+                                } else if (!pItem.desc || pItem.desc === "DESKRIPSI TIDAK TERDAFTAR") {
+                                    pItem.desc = cloudDesc;
+                                }
+                            } else if (!pItem.desc || pItem.desc === "DESKRIPSI TIDAK TERDAFTAR") {
+                                pItem.desc = cloudDesc;
+                            }
                         }
                         const rawCloudSys = (cP.sys !== undefined && cP.sys !== null && String(cP.sys).trim() !== '')
                             ? cP.sys
                             : ((cP.SYS !== undefined && cP.SYS !== null && String(cP.SYS).trim() !== '') ? cP.SYS : null);
                         const cloudSys = rawCloudSys !== null ? Number(rawCloudSys) : NaN;
                         if (!isNaN(cloudSys) && cloudSys >= 0) {
-                            if (showNotice) {
-                                pItem.sys = cloudSys;
+                            const isLocalEditingSku = !showNotice && dirtyLocalSkus.has(cSku);
+                            if (showNotice || !isLocalEditingSku) {
+                                const masterSysVal = masterSystem[cSku] ? Number(masterSystem[cSku].sys) : null;
                                 if (!doneScSkus.has(cSku) && cP.status !== "DONE SC" && cP.finalStatus !== "DONE SC") {
-                                    const masterSysVal = masterSystem[cSku] ? Number(masterSystem[cSku].sys) : null;
                                     if (masterSysVal === null || masterSysVal !== cloudSys) {
+                                        pItem.sys = cloudSys;
                                         cloudPosSysOverrides.set(cSku, cloudSys);
-                                    } else {
+                                    } else if (showNotice) {
+                                        pItem.sys = cloudSys;
                                         cloudPosRevertedToMaster.set(cSku, cloudSys);
                                     }
+                                } else if (showNotice || pItem.sys === undefined || pItem.sys === null || Number(pItem.sys) === 0) {
+                                    pItem.sys = cloudSys;
                                 }
                             } else if (cloudSys > 0 && (pItem.sys === undefined || pItem.sys === null || Number(pItem.sys) === 0)) {
                                 pItem.sys = cloudSys;
@@ -3652,15 +3779,26 @@
                         if (masterSystem[sKey]) masterSystem[sKey].sys = sysVal;
                     });
                 }
-                if (showNotice && cloudPosSysOverrides.size > 0) {
+                if (showNotice && cloudPosDescRevertedToMaster.size > 0) {
+                    cloudPosDescRevertedToMaster.forEach((descVal, sKey) => {
+                        manualEditedDesc.delete(sKey);
+                        if (masterSystem[sKey]) masterSystem[sKey].desc = descVal;
+                    });
+                }
+                if (cloudPosSysOverrides.size > 0 || cloudPosDescOverrides.size > 0) {
                     const syncNowMs = Date.now();
                     cloudPosSysOverrides.forEach((sysVal, sKey) => {
                         if (!doneScSkus.has(sKey)) {
                             manualEditedSys.set(sKey, { sys: sysVal, editedAt: syncNowMs, fromCloudPos: true });
                         }
                     });
+                    cloudPosDescOverrides.forEach((descVal, sKey) => {
+                        if (!doneScSkus.has(sKey)) {
+                            manualEditedDesc.set(sKey, { desc: descVal, editedAt: syncNowMs, fromCloudPos: true });
+                        }
+                    });
                 }
-                if (manualEditedSys.size > 0 || manualEditedDesc.size > 0 || (showNotice && cloudPosRevertedToMaster.size > 0)) {
+                if (manualEditedSys.size > 0 || manualEditedDesc.size > 0 || (showNotice && (cloudPosRevertedToMaster.size > 0 || cloudPosDescRevertedToMaster.size > 0))) {
                     manualEditedSys.forEach((entry, sKey) => { if (masterSystem[sKey] && entry && entry.sys !== undefined) masterSystem[sKey].sys = Number(entry.sys) || 0; });
                     manualEditedDesc.forEach((entry, sKey) => { if (masterSystem[sKey] && entry && entry.desc) masterSystem[sKey].desc = String(entry.desc).trim().toUpperCase(); });
                     rebuildMasterCache();
@@ -5348,8 +5486,9 @@
             saveDoneScSkus();
             saveLockedSnapshots();
 
-            // 2. Kirim sinyal update status DONE SC langsung ke Google Apps Script / Spreadsheet
-            postToCloudAsync({
+            // 2. Simpan ke localforage lalu kirim status DONE SC satu kali ke Cloud (tanpa double POST)
+            saveToLocalStorage(false, false, true);
+            postToCloudWithMetaAsync({
                 action: "saveDoneSc",
                 storeCode: currentStore,
                 sku: item.sku,
@@ -5362,11 +5501,17 @@
                 },
                 doneScSkus: Array.from(doneScSkus),
                 updatedAt: new Date().toISOString()
+            }).then(doneRes => {
+                if (doneRes && doneRes.ok && !doneRes.opaque) {
+                    dirtyLocalSkus.delete(item.sku);
+                    dirtyLocalAbsoluteSkus.delete(item.sku);
+                    pendingScanDeltas.delete(item.sku);
+                    persistDirtySyncState();
+                    if (dirtyLocalSkus.size > 0) uploadAllDataToCloud();
+                } else {
+                    uploadAllDataToCloud();
+                }
             });
-
-            // 3. Simpan ke localforage dan kirim satu kali ke cloud
-            saveToLocalStorage(false, false, true);
-            uploadAllDataToCloud();
 
             // Otomatis pindah ke tab Step 3 (POS) dan sorot SKU ini
             switchTab('step3Container');
@@ -5398,12 +5543,25 @@
                     unlockSkuLocks(cleanSku, false);
                 }
             }
-            if (scanIndexMap.has(item.sku)) {
-                const targetScan = rawScanning[scanIndexMap.get(item.sku)];
+            const cleanSkuKey = cleanSkuValue(item.sku);
+            const activeRack = (item.rackScan && item.rackScan !== '-') ? item.rackScan : (item.rackMaster || item.rack || '-');
+            const nowStr = getCurrentFormattedDate();
+            if (scanIndexMap.has(cleanSkuKey)) {
+                const targetScan = rawScanning[scanIndexMap.get(cleanSkuKey)];
                 targetScan.qty = newScanQty; targetScan.inputScanQty = newScanQty; targetScan.isPureScan = true; targetScan.manualEdited = true; targetScan.scannedAfterCheck = false;
             } else if (newScanQty > 0) {
-                rawScanning.push({ rack: item.rackMaster || item.rack || '-', sku: item.sku, qty: newScanQty, inputScanQty: newScanQty, isPureScan: true, manualEdited: true, scannedAfterCheck: false, scanTime: getCurrentFormattedDate() });
+                rawScanning.push({ rack: activeRack, sku: cleanSkuKey, qty: newScanQty, inputScanQty: newScanQty, isPureScan: true, manualEdited: true, scannedAfterCheck: false, scanTime: nowStr });
                 rebuildScanIndexMap();
+            }
+            // Selaraskan rawScanRecords agar Rinci Baris & Progres Scan Harian selalu cocok dengan hasil verifikasi
+            if (Array.isArray(rawScanRecords) && rawScanRecords.length > 0) {
+                const existingRec = rawScanRecords.find(r => r && cleanSkuValue(r.sku) === cleanSkuKey);
+                const preservedTime = existingRec && existingRec.scanTime ? existingRec.scanTime : nowStr;
+                rawScanRecords = rawScanRecords.filter(r => !r || cleanSkuValue(r.sku) !== cleanSkuKey);
+                if (newScanQty > 0) {
+                    rawScanRecords.unshift({ rack: activeRack, sku: cleanSkuKey, qty: newScanQty, scanTime: preservedTime, lineNo: rawScanRecords.length + 1 });
+                }
+                rebuildScanRecordsMap();
             }
         }
 
@@ -5640,22 +5798,35 @@
         }
 
         function ensureXlsxLoaded() { if (typeof XLSX === "undefined") { showToast("Library Excel (SheetJS) belum termuat. Periksa koneksi internet lalu muat ulang halaman.", "error"); return false; } return true; }
-        function generateAndDownloadScExcel(items, baseFileName) { if (!ensureXlsxLoaded()) return;
+        async function generateAndDownloadScExcel(items, baseFileName) {
             const STORE_CODE_MAP = {
                 'XCMG': 'JW1023',
                 'XKLR': 'JW5003',
                 'XCIH': 'JW1032'
             };
             const storeCode = STORE_CODE_MAP[currentStore] || currentStore;
-            
+
             const now = new Date();
             const dd = String(now.getDate()).padStart(2, '0');
             const mm = String(now.getMonth() + 1).padStart(2, '0');
             const yyyy = now.getFullYear();
             const todayStr = `${dd}${mm}${yyyy}`;
 
-            // Format baris persis seperti format ERP pada gambar
-            const excelRows = items.map(item => {
+            const ASSIGNMENT_OPTIONS = [
+                "Store Initiative (Barcode Check)",
+                "Store Initiative (Balance Check by Gondola)",
+                "Store Initiative (Daily Stock Count)",
+                "Store Initiative (Keepstock Verification)",
+                "Store Initiative (Damaged / Defective)",
+                "Store Initiative (Receiving Discrepancy)",
+                "Store Initiative (Wrong Input / Admin Error)",
+                "HQ Request (Cycle Count)",
+                "Audit Finding (Internal Audit)",
+                "Others"
+            ];
+            const DEFAULT_ASSIGNMENT = ASSIGNMENT_OPTIONS[0];
+
+            const mappedRows = items.map(item => {
                 let itemDateStr = todayStr;
                 if (item.doneScDate) {
                     const parts = item.doneScDate.split(' ')[0].split('/');
@@ -5664,35 +5835,118 @@
                     const parts = item.check3.time.split(' ')[0].split('/');
                     if (parts.length === 3) itemDateStr = `${parts[0]}${parts[1]}${parts[2]}`;
                 }
-
-                const remark = `${currentStore} SC ${itemDateStr}`;
-
+                const phys = Number(item.fisik !== undefined ? item.fisik : item.fisikScan) || 0;
+                const sys = Number(item.sys) || 0;
                 return {
-                    "STORE CODE": storeCode,
-                    "REMARK": remark,
-                    "SKU": String(item.sku || '').trim(),
-                    "PHYSICAL BALANCE": Number(item.fisik !== undefined ? item.fisik : item.fisikScan) || 0,
-                    "SYSTEM BALANCE": Number(item.sys) || 0,
-                    "VARIANCE": Number(item.dif) || 0,
-                    "ASSIGNMENT": "Store Initiative (Balance Check by Gondola)"
+                    storeCode: storeCode,
+                    remark: `${currentStore} SC ${itemDateStr}`,
+                    sku: String(item.sku || '').trim(),
+                    phys: phys,
+                    sys: sys,
+                    variance: phys - sys,
+                    assignment: DEFAULT_ASSIGNMENT
                 };
             });
 
+            const fileName = `${storeCode} ${currentStore} SC ${todayStr}.xlsx`;
+
+            // Jalur Utama: ExcelJS v4.4.0 (Rumus VARIANCE =D2-E2 + Dropdown Data Validation ASSIGNMENT)
+            if (typeof ExcelJS !== 'undefined') {
+                try {
+                    const wb = new ExcelJS.Workbook();
+                    const ws = wb.addWorksheet(storeCode);
+
+                    ws.columns = [
+                        { header: "STORE CODE", key: "storeCode", width: 14 },
+                        { header: "REMARK", key: "remark", width: 22 },
+                        { header: "SKU", key: "sku", width: 16 },
+                        { header: "PHYSICAL BALANCE", key: "phys", width: 18 },
+                        { header: "SYSTEM BALANCE", key: "sys", width: 17 },
+                        { header: "VARIANCE", key: "variance", width: 13 },
+                        { header: "ASSIGNMENT", key: "assignment", width: 42 }
+                    ];
+
+                    const headerRow = ws.getRow(1);
+                    headerRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+                    headerRow.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+                    headerRow.alignment = { vertical: 'middle', horizontal: 'center' };
+
+                    // Daftar opsi dropdown di kolom M (M2:M11)
+                    ws.getCell('M1').value = 'ASSIGNMENT OPTIONS';
+                    ws.getCell('M1').font = { bold: true };
+                    ws.getColumn(13).width = 42;
+                    for (let j = 0; j < ASSIGNMENT_OPTIONS.length; j++) {
+                        ws.getCell(`M${j + 2}`).value = ASSIGNMENT_OPTIONS[j];
+                    }
+
+                    for (let i = 0; i < mappedRows.length; i++) {
+                        const r = mappedRows[i];
+                        const rowIdx = i + 2;
+                        const row = ws.getRow(rowIdx);
+                        row.getCell(1).value = r.storeCode;
+                        row.getCell(2).value = r.remark;
+                        row.getCell(3).value = r.sku;
+                        row.getCell(3).numFmt = '@';
+                        row.getCell(4).value = r.phys;
+                        row.getCell(5).value = r.sys;
+                        row.getCell(6).value = { formula: `D${rowIdx}-E${rowIdx}`, result: r.variance };
+                        row.getCell(7).value = r.assignment;
+                    }
+
+                    // Terapkan Dropdown Validasi Native Excel di G2:G1000
+                    const maxValidationRow = Math.max(1000, mappedRows.length + 1);
+                    for (let rIdx = 2; rIdx <= maxValidationRow; rIdx++) {
+                        ws.getCell(`G${rIdx}`).dataValidation = {
+                            type: 'list',
+                            allowBlank: true,
+                            formulae: ['=$M$2:$M$11']
+                        };
+                    }
+
+                    const buffer = await wb.xlsx.writeBuffer();
+                    const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = fileName;
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                    setTimeout(() => URL.revokeObjectURL(url), 2000);
+
+                    recordActivity('EXPORT_EXCEL_SC', `${items.length} SKU`, `Export Stock Correction ExcelJS format ERP (${items.length} baris)`, 'PETUGAS');
+                    showToast(`Berhasil mengunduh Excel SC (${items.length} data, rumus & dropdown aktif): ${fileName}`, 'success');
+                    return;
+                } catch (excelJsErr) {
+                    console.warn("ExcelJS fallback to SheetJS:", excelJsErr);
+                }
+            }
+
+            // Fallback: SheetJS (jika ExcelJS tidak tersedia / offline)
+            if (!ensureXlsxLoaded()) return;
+            const excelRows = mappedRows.map(r => ({
+                "STORE CODE": r.storeCode,
+                "REMARK": r.remark,
+                "SKU": r.sku,
+                "PHYSICAL BALANCE": r.phys,
+                "SYSTEM BALANCE": r.sys,
+                "VARIANCE": r.variance,
+                "ASSIGNMENT": r.assignment
+            }));
+
             const ws = XLSX.utils.json_to_sheet(excelRows);
-            
-            // Format kolom SKU sebagai string teks agar tidak hilang angka 0 di depan
             const range = XLSX.utils.decode_range(ws['!ref']);
             for (let R = range.s.r + 1; R <= range.e.r; ++R) {
-                const skuCell = ws[XLSX.utils.encode_cell({ r: R, c: 2 })]; // Kolom C
+                const skuCell = ws[XLSX.utils.encode_cell({ r: R, c: 2 })];
                 if (skuCell) skuCell.t = 's';
+                const varCell = ws[XLSX.utils.encode_cell({ r: R, c: 5 })];
+                if (varCell) varCell.f = `D${R + 1}-E${R + 1}`;
             }
 
             const wb = XLSX.utils.book_new();
-            XLSX.utils.book_append_sheet(wb, ws, "Sheet1");
-            
-            const fileName = `${baseFileName}_${todayStr}.xlsx`;
+            XLSX.utils.book_append_sheet(wb, ws, storeCode);
             XLSX.writeFile(wb, fileName);
-            
+
             recordActivity('EXPORT_EXCEL_SC', `${items.length} SKU`, `Export Stock Correction format ERP (${items.length} baris)`, 'PETUGAS');
             showToast(`Berhasil mengunduh Excel ${items.length} data (${fileName})!`, 'success');
         }
@@ -5820,12 +6074,12 @@
                 const ksObj = keepstockMap[sku] || { qty: 0 };
                 const kQty = Math.max(0, Number(ksObj.qty) || 0); const master = masterSystem[sku] || { sys: 0 };
                 const sQty = Math.max(0, Number(master.sys) || 0);
-                if (rawScanRecordsMap.has(sku)) {
+                if (rawScanRecordsMap.has(sku) && !scan.manualEdited) {
                     const pureFromRecords = rawScanRecordsMap.get(sku).qty;
                     if (scan.qty !== pureFromRecords) { scan.qty = pureFromRecords; scan.inputScanQty = pureFromRecords; markSkuAbsoluteDirty(sku); correctedCount++; }
-                } else if (kQty > 0 && scan.qty >= kQty) {
+                } else if (kQty > 0 && !scan.manualEdited && (scan.fromLegacyCloud === true || !scan.isPureScan) && scan.qty >= kQty) {
                     const currentTotal = calculateTotalFisik(scan.qty, kQty); const currentDif = currentTotal - sQty;
-                    if (currentDif >= kQty && (scan.qty - kQty) >= 0) { scan.qty = scan.qty - kQty; scan.inputScanQty = scan.qty; markSkuAbsoluteDirty(sku); correctedCount++; }
+                    if (currentDif === kQty && (scan.qty - kQty) >= 0) { scan.qty = scan.qty - kQty; scan.inputScanQty = scan.qty; scan.fromLegacyCloud = false; markSkuAbsoluteDirty(sku); correctedCount++; }
                 }
                 scan.isPureScan = true;
             }
@@ -6369,7 +6623,7 @@
             manualEditedKeepstock.clear();
             manualEditedSys.clear();
             manualEditedDesc.clear();
-            clearDirtySyncState();
+            clearDirtySyncState(false);
             scanIndexMap.clear();
             rawScanRecordsMap.clear();
             masterPage = 1; posPage = 1; untallyPage = 1; scanVisibleLimit = 50; posDoneScDateFilter = ''; unscanRackFilter = ''; activeRackFilter = '';
@@ -6446,11 +6700,11 @@
         function updateAsyncProgress(current, total, detailsText = '') { const pct = Math.min(100, Math.round((current / Math.max(1, total)) * 100)); const bar = document.getElementById('asyncProgressBar'); const pctText = document.getElementById('asyncProcessPct'); const detText = document.getElementById('asyncProcessDetails'); if (bar) bar.style.width = `${pct}%`; if (pctText) pctText.innerText = `${pct}%`; if (detText) detText.innerText = detailsText || `${current.toLocaleString('id-ID')} / ${total.toLocaleString('id-ID')} baris`; }
         function hideAsyncProgress() { const modal = document.getElementById('asyncProcessingModal'); if (modal) modal.classList.add('hidden'); }
         function setMasterImportMode(mode) { masterImportMode = mode; const btnReplace = document.getElementById('btnModeReplace'); const btnMerge = document.getElementById('btnModeMerge'); if (mode === 'replace') { btnReplace.className = "px-2.5 py-1 rounded-lg font-bold bg-sky-500 text-slate-950 transition-all"; btnMerge.className = "px-2.5 py-1 rounded-lg font-bold text-slate-400 hover:text-white transition-all"; } else { btnMerge.className = "px-2.5 py-1 rounded-lg font-bold bg-sky-500 text-slate-950 transition-all"; btnReplace.className = "px-2.5 py-1 rounded-lg font-bold text-slate-400 hover:text-white transition-all"; } }
-        function clearMasterDataPrompt() { if (masterSkuList.length === 0) { showToast("Data Master sudah kosong.", "info"); return; } requestAdminAction(`Reset Data Master ${currentStore}`, `Masukkan password admin untuk mengosongkan ${masterSkuList.length.toLocaleString('id-ID')} SKU Master lokal:`, async () => { lastLocalEditAt = Date.now(); lastMasterUploadFinishedAt = Date.now(); recordActivity('RESET_MASTER', 'SEMUA_MASTER', `Reset ${masterSkuList.length} SKU Master lokal cabang ${currentStore}`, 'ADMIN'); clearManualOverrides(true); masterSystem = {}; rebuildMasterCache(); await localforage.setItem(getStorageKey('masterSystem'), masterSystem); processToPOS(); document.getElementById('masterStatusContainer').classList.add('hidden'); renderActiveTabUI(); postMasterKeepstockToBothRoundsAsync({ action: "clearMasterData", storeCode: currentStore }); showToast(`Data Master lokal cabang ${currentStore} telah direset.`, 'warning'); }); }
+        function clearMasterDataPrompt() { if (masterSkuList.length === 0) { showToast("Data Master sudah kosong.", "info"); return; } requestAdminAction(`Reset Data Master ${currentStore}`, `Masukkan password admin untuk mengosongkan ${masterSkuList.length.toLocaleString('id-ID')} SKU Master lokal:`, async () => { lastLocalEditAt = Date.now(); lastMasterUploadFinishedAt = Date.now(); recordActivity('RESET_MASTER', 'SEMUA_MASTER', `Reset ${masterSkuList.length} SKU Master lokal cabang ${currentStore}`, 'ADMIN'); clearManualOverrides(true); masterSystem = {}; rebuildMasterCache(); await localforage.setItem(getStorageKey('masterSystem'), masterSystem); processToPOS(); await localforage.setItem(getStorageKey('posData'), posData); document.getElementById('masterStatusContainer').classList.add('hidden'); renderActiveTabUI(); postMasterKeepstockToBothRoundsAsync({ action: "clearMasterData", storeCode: currentStore }); showToast(`Data Master lokal cabang ${currentStore} telah direset.`, 'warning'); }); }
         async function processMasterPaste() { const inputEl = document.getElementById('pasteMasterInput'); if (!inputEl) return; const rawText = inputEl.value; if (!rawText || !rawText.trim()) { showToast("Tempelkan data Tarikan POS terlebih dahulu.", "warning"); return; } const lines = rawText.split(/\r?\n/); const { addedCount, updatedCount, rawValidRows } = await parseAndApplyMasterRowsChunked(lines); if (rawValidRows === 0) { showToast("Tidak ditemukan baris SKU yang valid.", "error"); return; } inputEl.value = ''; await finalizeMasterImport(addedCount, updatedCount, rawValidRows); }
         function triggerMasterFileInput() { const el = document.getElementById('hiddenMasterFileInput'); if (el) { el.value = ''; el.click(); } }
         function onMasterFileSelected(e) { const file = e.target.files && e.target.files[0]; if (!file) return; const ext = file.name.split('.').pop().toLowerCase(); const reader = new FileReader(); if (ext === 'xlsx' || ext === 'xls') { if (!ensureXlsxLoaded()) return; reader.onload = async function(evt) { try { const data = new Uint8Array(evt.target.result); const workbook = XLSX.read(data, { type: 'array' }); const firstSheet = workbook.Sheets[workbook.SheetNames[0]]; const rows = XLSX.utils.sheet_to_json(firstSheet, { header: 1, defval: '' }); const { addedCount, updatedCount, rawValidRows } = await parseAndApplyMasterRowsChunked(rows); if (rawValidRows === 0) { showToast("File Excel tidak memiliki baris SKU yang valid.", "error"); return; } await finalizeMasterImport(addedCount, updatedCount, rawValidRows); } catch (err) { showToast(`Gagal membaca file Excel: ${err.message}`, "error"); } }; reader.readAsArrayBuffer(file); } else { reader.onload = async function(evt) { try { const text = evt.target.result || ''; const lines = text.split(/\r?\n/); const { addedCount, updatedCount, rawValidRows } = await parseAndApplyMasterRowsChunked(lines); if (rawValidRows === 0) { showToast("File CSV/TXT tidak memiliki baris SKU yang valid.", "error"); return; } await finalizeMasterImport(addedCount, updatedCount, rawValidRows); } catch (err) { showToast(`Gagal membaca file: ${err.message}`, "error"); } }; reader.readAsText(file); } }
-        async function finalizeMasterImport(addedCount, updatedCount, rawValidRows) { clearManualOverrides(true); const statusBox = document.getElementById('masterStatusContainer'); if (statusBox) statusBox.classList.remove('hidden'); document.getElementById('masterSummaryDetails').innerHTML = `Baris Tarikan Dibaca: <b>${rawValidRows.toLocaleString('id-ID')} baris</b> | SKU Baru: <b>+${addedCount.toLocaleString('id-ID')}</b> | Multi-Rak Digabung: <b>${updatedCount.toLocaleString('id-ID')}</b> | <b>Total Master: ${masterSkuList.length.toLocaleString('id-ID')} SKU</b> (Total Stok Sys: ${totalMasterSysUnits.toLocaleString('id-ID')} unit)`; masterPage = 1; processToPOS(); renderActiveTabUI(); lookupSkuSystemInfo(); await localforage.setItem(getStorageKey('masterSystem'), masterSystem); await localforage.setItem(getStorageKey('posData'), posData); await uploadMasterInBatches(); }
+        async function finalizeMasterImport(addedCount, updatedCount, rawValidRows) { clearManualOverrides(true, true); manualEditedSys.forEach((entry, sKey) => { if (entry && entry.fromCloudPos && masterSystem[sKey] && entry.sys !== undefined) masterSystem[sKey].sys = Number(entry.sys) || 0; }); manualEditedDesc.forEach((entry, sKey) => { if (entry && entry.fromCloudPos && masterSystem[sKey] && entry.desc) masterSystem[sKey].desc = String(entry.desc).trim().toUpperCase(); }); rebuildMasterCache(); const statusBox = document.getElementById('masterStatusContainer'); if (statusBox) statusBox.classList.remove('hidden'); document.getElementById('masterSummaryDetails').innerHTML = `Baris Tarikan Dibaca: <b>${rawValidRows.toLocaleString('id-ID')} baris</b> | SKU Baru: <b>+${addedCount.toLocaleString('id-ID')}</b> | Multi-Rak Digabung: <b>${updatedCount.toLocaleString('id-ID')}</b> | <b>Total Master: ${masterSkuList.length.toLocaleString('id-ID')} SKU</b> (Total Stok Sys: ${totalMasterSysUnits.toLocaleString('id-ID')} unit)`; masterPage = 1; processToPOS(); renderActiveTabUI(); lookupSkuSystemInfo(); await localforage.setItem(getStorageKey('masterSystem'), masterSystem); await localforage.setItem(getStorageKey('posData'), posData); await uploadMasterInBatches(); }
         function onSearchMasterInput() { if (searchDebounceTimer) clearTimeout(searchDebounceTimer); searchDebounceTimer = setTimeout(() => { const el = document.getElementById('searchMasterInput'); masterSearchQuery = el ? el.value.trim().toLowerCase() : ''; masterPage = 1; renderMasterTable(); }, 120); }
         function changeMasterPage(delta) { masterPage = Math.max(1, masterPage + delta); renderMasterTable(); }
         function renderMasterTable() { renderMasterUpdateInfoBox(); const container = document.getElementById('masterTableContainer'); const countLbl = document.getElementById('lblMasterTableCount'); if (!container) return; if (countLbl) countLbl.innerText = masterSkuList.length.toLocaleString('id-ID'); if (masterSkuList.length === 0) { container.innerHTML = `<p class="text-center py-6 text-xs text-slate-500 italic">Belum ada Data Master dimuat. Silakan tempel Tarikan Data POS atau pilih file di atas.</p>`; return; } let filteredKeys = masterSkuList; if (masterSearchQuery) { filteredKeys = []; for (let i = 0; i < masterSkuList.length; i++) { const sku = masterSkuList[i]; const item = masterSystem[sku]; if (sku.toLowerCase().includes(masterSearchQuery) || (item.desc && item.desc.toLowerCase().includes(masterSearchQuery)) || (item.rackMaster && item.rackMaster.toLowerCase().includes(masterSearchQuery))) { filteredKeys.push(sku); } } } const totalFiltered = filteredKeys.length; const totalPages = Math.max(1, Math.ceil(totalFiltered / MASTER_PAGE_SIZE)); if (masterPage > totalPages) masterPage = totalPages; const startIdx = (masterPage - 1) * MASTER_PAGE_SIZE; const endIdx = Math.min(startIdx + MASTER_PAGE_SIZE, totalFiltered); const htmlBuffer = [`<div class="overflow-x-auto rounded-xl border border-slate-800"><table class="w-full text-left border-collapse text-xs"><thead class="bg-[#060a14] text-slate-400 border-b border-slate-800"><tr><th class="p-2 border-r border-slate-800 text-center w-12">No</th><th class="p-2 border-r border-slate-800 w-32">SKU</th><th class="p-2 border-r border-slate-800 text-center w-24">Rak Master</th><th class="p-2 border-r border-slate-800">Deskripsi Barang</th><th class="p-2 text-center w-20">Sys Qty</th></tr></thead><tbody class="divide-y divide-slate-800/60">`]; if (totalFiltered === 0) { htmlBuffer.push(`<tr><td colspan="5" class="p-4 text-center text-slate-500 italic">Tidak ada SKU Master yang cocok dengan pencarian.</td></tr>`); } else { for (let i = startIdx; i < endIdx; i++) { const sku = filteredKeys[i]; const m = masterSystem[sku]; htmlBuffer.push(`<tr class="hover:bg-slate-900/50"><td class="p-2 border-r border-slate-800/70 text-center text-slate-500">${i + 1}</td><td class="p-2 border-r border-slate-800/70 font-mono font-bold text-sky-400">${escapeHtml(sku)}</td><td class="p-2 border-r border-slate-800/70 text-center font-bold text-amber-300">${escapeHtml(m.rackMaster || '-')}</td><td class="p-2 border-r border-slate-800/70 text-slate-200 truncate max-w-[240px]" title="${escapeHtml(m.desc || '-')}">${escapeHtml(m.desc || '-')}</td><td class="p-2 text-center font-bold text-emerald-400">${m.sys}</td></tr>`); } } htmlBuffer.push(`</tbody></table></div>`); if (totalPages > 1) { htmlBuffer.push(`<div class="flex items-center justify-between pt-2 text-[11px] text-slate-400"><span>Menampilkan ${(startIdx + 1).toLocaleString('id-ID')}–${endIdx.toLocaleString('id-ID')} dari ${totalFiltered.toLocaleString('id-ID')} SKU</span><div class="flex items-center gap-1.5"><button type="button" onclick="changeMasterPage(-1)" ${masterPage <= 1 ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-white font-bold">Prev</button><span class="px-2 font-bold text-sky-400">Hal ${masterPage}/${totalPages}</span><button type="button" onclick="changeMasterPage(1)" ${masterPage >= totalPages ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-white font-bold">Next</button></div></div>`); } container.innerHTML = htmlBuffer.join(''); }
@@ -6698,15 +6952,62 @@
                     const p = posData[i];
                     if (p && p.sku) prevPosSysBySku.set(cleanSkuValue(p.sku), Number(p.sys) || 0);
                 }
-                clearManualOverrides(true);
+
+                // Pertahankan edit Sys/Deskripsi dari sheet POS_[CABANG] agar kebal terhadap Tarik Master
+                clearManualOverrides(true, true);
+                const protectedPosSkus = new Set();
+                const syncNowMs = Date.now();
+
+                if (Array.isArray(data.posData) && data.posData.length > 0) {
+                    for (let i = 0; i < data.posData.length; i++) {
+                        const cp = data.posData[i];
+                        const cSku = cleanSkuValue(cp && cp.sku);
+                        if (!cSku || deletedSkus.has(cSku)) continue;
+                        const rawCpSys = (cp.sys !== undefined && cp.sys !== null && String(cp.sys).trim() !== '')
+                            ? cp.sys
+                            : ((cp.SYS !== undefined && cp.SYS !== null && String(cp.SYS).trim() !== '') ? cp.SYS : null);
+                        const cpSysNum = rawCpSys !== null ? Number(rawCpSys) : NaN;
+                        if (!isNaN(cpSysNum) && cpSysNum >= 0) {
+                            const masterSysVal = cleanMaster[cSku] ? Number(cleanMaster[cSku].sys) : null;
+                            if (masterSysVal !== null && cpSysNum !== masterSysVal) {
+                                manualEditedSys.set(cSku, { sys: cpSysNum, editedAt: syncNowMs, fromCloudPos: true });
+                                protectedPosSkus.add(cSku);
+                            }
+                        }
+                        const cpDesc = String(cp.desc || cp.DESKRIPSI || '').trim().toUpperCase();
+                        if (cpDesc && cpDesc !== 'DESKRIPSI TIDAK TERDAFTAR' && cleanMaster[cSku]) {
+                            const mDesc = String(cleanMaster[cSku].desc || '').trim().toUpperCase();
+                            if (cpDesc !== mDesc) {
+                                manualEditedDesc.set(cSku, { desc: cpDesc, editedAt: syncNowMs, fromCloudPos: true });
+                                protectedPosSkus.add(cSku);
+                            }
+                        }
+                    }
+                }
+
+                // Terapkan kembali override dari POS_[CABANG] di atas Master baru
+                manualEditedSys.forEach((entry, sKey) => {
+                    if (entry && entry.fromCloudPos && cleanMaster[sKey] && entry.sys !== undefined) {
+                        cleanMaster[sKey].sys = Number(entry.sys) || 0;
+                        protectedPosSkus.add(sKey);
+                    }
+                });
+                manualEditedDesc.forEach((entry, sKey) => {
+                    if (entry && entry.fromCloudPos && cleanMaster[sKey] && entry.desc) {
+                        cleanMaster[sKey].desc = String(entry.desc).trim().toUpperCase();
+                        protectedPosSkus.add(sKey);
+                    }
+                });
+                saveManualOverrides();
+
                 masterSystem = cleanMaster;
                 rebuildMasterCache();
                 masterPage = 1;
 
-                // Reset kunci TALLY sementara jika Sys baru dari MASTER_[CABANG] berbeda dari Sys lama (DONE SC tetap terkunci)
+                // Reset kunci TALLY sementara hanya jika Sys Master baru berubah & SKU tidak dilindungi oleh edit POS_[CABANG] / DONE SC
                 let changedPosSysCount = 0;
                 prevPosSysBySku.forEach((oldSysVal, pSku) => {
-                    if (doneScSkus.has(pSku) || !masterSystem[pSku]) return;
+                    if (doneScSkus.has(pSku) || protectedPosSkus.has(pSku) || !masterSystem[pSku]) return;
                     const newMasterSys = Number(masterSystem[pSku].sys) || 0;
                     if (newMasterSys !== oldSysVal) {
                         unlockSkuLocks(pSku, false);
@@ -6730,8 +7031,11 @@
                 lookupSkuSystemInfo();
                 renderMasterUpdateInfoBox();
 
-                setMasterFetchStatus('success', `<i class="fa-solid fa-circle-check text-emerald-400 shrink-0"></i><span>Berhasil tarik <b>MASTER_${escapeHtml(reqStore)}</b>: <b>${masterSkuList.length.toLocaleString('id-ID')} SKU</b> (Total Stok Sys: <b>${totalMasterSysUnits.toLocaleString('id-ID')} unit</b>).</span>`);
-                showToast(`Master ${reqStore} berhasil diperbarui (${masterSkuList.length.toLocaleString('id-ID')} SKU, Sys: ${totalMasterSysUnits.toLocaleString('id-ID')} unit)!`, 'success');
+                const protectedNote = protectedPosSkus.size > 0
+                    ? ` (${protectedPosSkus.size.toLocaleString('id-ID')} SKU edit POS_${escapeHtml(reqStore)} terlindungi)`
+                    : '';
+                setMasterFetchStatus('success', `<i class="fa-solid fa-circle-check text-emerald-400 shrink-0"></i><span>Berhasil tarik <b>MASTER_${escapeHtml(reqStore)}</b>: <b>${masterSkuList.length.toLocaleString('id-ID')} SKU</b> (Total Stok Sys: <b>${totalMasterSysUnits.toLocaleString('id-ID')} unit</b>)${protectedNote}.</span>`);
+                showToast(`Master ${reqStore} berhasil diperbarui (${masterSkuList.length.toLocaleString('id-ID')} SKU, Sys: ${totalMasterSysUnits.toLocaleString('id-ID')} unit)${protectedPosSkus.size > 0 ? ` — ${protectedPosSkus.size} SKU edit POS_${reqStore} tetap dipertahankan` : ''}!`, 'success');
             } catch (err) {
                 console.error("fetchLatestMasterFromCloud error:", err);
                 const errMsg = (err && err.message) ? err.message : 'Gagal terhubung ke server Google Apps Script.';
@@ -7249,14 +7553,17 @@
                     renderScanHistory();
                     if (!stillHasTargetSku && targetSku) {
                         await saveToLocalStorage(false, false, true);
-                        await postToCloudAsync({
+                        const delRawRes = await postToCloudWithMetaAsync({
                             action: "deleteSku",
                             storeCode: currentStore,
                             sku: targetSku,
                             deletedSkus: Array.from(deletedSkus),
                             updatedAt: new Date().toISOString()
                         });
-                        uploadAllDataToCloud();
+                        dirtyLocalSkus.delete(targetSku); dirtyLocalAbsoluteSkus.delete(targetSku); pendingScanDeltas.delete(targetSku); persistDirtySyncState();
+                        if (!delRawRes.ok || delRawRes.opaque || dirtyLocalSkus.size > 0) {
+                            uploadAllDataToCloud();
+                        }
                     } else {
                         await saveToLocalStorage(true, false);
                     }
@@ -7282,16 +7589,21 @@
                     processToPOS();
                     renderScanHistory();
                     await saveToLocalStorage(false, false, true);
+                    let delAccOk = false;
                     if (removedSku) {
-                        await postToCloudAsync({
+                        const delAccRes = await postToCloudWithMetaAsync({
                             action: "deleteSku",
                             storeCode: currentStore,
                             sku: removedSku,
                             deletedSkus: Array.from(deletedSkus),
                             updatedAt: new Date().toISOString()
                         });
+                        delAccOk = Boolean(delAccRes && delAccRes.ok && !delAccRes.opaque);
+                        dirtyLocalSkus.delete(removedSku); dirtyLocalAbsoluteSkus.delete(removedSku); pendingScanDeltas.delete(removedSku); persistDirtySyncState();
                     }
-                    uploadAllDataToCloud();
+                    if (!delAccOk || dirtyLocalSkus.size > 0) {
+                        uploadAllDataToCloud();
+                    }
                     showToast(`SKU ${removedSku} dihapus dari riwayat scan & Cloud.`, 'info');
                 });
             }
@@ -7419,12 +7731,13 @@
         }
         function cancelFileImport() { pendingImportFile = null; pendingImportHash = ""; document.getElementById('importConfirmModal').classList.add('hidden'); const inputEl = document.getElementById('hiddenScanFileInput'); if (inputEl) inputEl.value = ''; }
         function parseSmartScanLine(line, activeRack, defaultRack) { if (!line) return null; let parts = []; if (line.includes('\t')) parts = line.split('\t'); else if (line.includes(',')) parts = line.split(','); else if (line.includes(';')) parts = line.split(';'); else if (line.includes('|')) parts = line.split('|'); else parts = line.trim().split(/\s+/); parts = parts.map(p => p.trim().replace(/^["']|["']$/g, '')).filter(p => p !== ''); if (parts.length === 0) return null; const p0Upper = parts[0].toUpperCase(); if (['SKU', 'RAK', 'BARCODE', 'PLU', 'NO', 'ITEM', 'LOKASI', 'S_PLUCODE', 'KODE'].includes(p0Upper)) return { isHeader: true }; if (parts.length === 1) { const val = parts[0]; if (val.toUpperCase().startsWith('RAK:') || val.toUpperCase().startsWith('LOKASI:')) { const r = val.split(':')[1].trim().toUpperCase(); return { setRack: r || activeRack }; } if (/^[A-Za-z]+[-A-Za-z0-9_]*$/.test(val) && !/^\d{5,}$/.test(val) && (val.includes('-') || !masterSystem[val])) { return { setRack: val.toUpperCase() }; } return { sku: val, rack: activeRack !== '-' ? activeRack : defaultRack, qty: 1 }; } if (/^\d{1,5}$/.test(parts[0]) && parts.length >= 3) { if (parseInt(parts[0]) < 10000 && !masterSystem[parts[0]]) { parts.shift(); } } let sku = ''; let rack = activeRack !== '-' ? activeRack : defaultRack; let qty = 1; if (parts.length === 2) { const [p0, p1] = parts; const p0IsMaster = !!masterSystem[p0]; const p1IsMaster = !!masterSystem[p1]; const p0IsDigits = /^\d{5,}$/.test(p0); const p1IsDigits = /^\d{5,}$/.test(p1); const p1IsSmallNum = /^\d+$/.test(p1) && parseInt(p1) <= 5000; if (p0IsMaster && !p1IsMaster) { sku = p0; if (p1IsSmallNum) { qty = parseInt(p1) || 1; } else { rack = p1.toUpperCase(); qty = 1; } } else if (p1IsMaster && !p0IsMaster) { sku = p1; rack = p0.toUpperCase(); qty = 1; } else if (p0IsDigits && !p1IsDigits) { sku = p0; rack = p1.toUpperCase(); qty = 1; } else if (!p0IsDigits && p1IsDigits) { sku = p1; rack = p0.toUpperCase(); qty = 1; } else if (p0IsDigits && p1IsSmallNum) { sku = p0; qty = parseInt(p1) || 1; } else if (p1IsSmallNum) { sku = p0; qty = parseInt(p1) || 1; } else { sku = p1; rack = p0.toUpperCase(); qty = 1; } } else if (parts.length >= 3) { const p0 = parts[0]; const p1 = parts[1]; const pLast = parts[parts.length - 1]; const lastIsSmallQty = /^\d+$/.test(pLast) && parseInt(pLast) <= 10000; if (lastIsSmallQty) { qty = Math.max(1, parseInt(pLast) || 1); if (masterSystem[p0] || /^\d{5,}$/.test(p0)) { sku = p0; rack = p1.toUpperCase(); } else { rack = p0.toUpperCase(); sku = p1; } } else { if (masterSystem[p1]) { sku = p1; rack = p0.toUpperCase(); qty = 1; } else if (masterSystem[p0]) { sku = p0; rack = p1.toUpperCase(); qty = 1; } else if (/^\d{5,}$/.test(p1)) { sku = p1; rack = p0.toUpperCase(); qty = 1; } else if (/^\d{5,}$/.test(p0)) { sku = p0; rack = p1.toUpperCase(); qty = 1; } else { sku = parts[2]; rack = p1.toUpperCase(); qty = 1; } } } if (/^\d{6,}$/.test(rack) && !/^\d+$/.test(sku)) { const temp = sku; sku = rack; rack = temp || '-'; } return { sku, rack, qty }; }
-        async function executeFileImport() { document.getElementById('importConfirmModal').classList.add('hidden'); if (!pendingImportFile) return; const file = pendingImportFile; const fileName = file.name; const timeStr = getCurrentFormattedDate(); const reader = new FileReader(); const fileNameNoExt = fileName.replace(/\.[^/.]+$/, "").toUpperCase(); const defaultRack = (fileNameNoExt && fileNameNoExt.length <= 15) ? fileNameNoExt : '-'; reader.onload = async function(evt) { try { let text = evt.target.result || ''; text = text.replace(/^\uFEFF/, '').replace(/\0/g, '').replace(/\r?\n\s*,/g, ',').replace(/"/g, ''); if (!text.trim()) { showToast("File kosong!", "warning"); return; } const lines = text.split(/\r?\n/); const totalLines = lines.length; showAsyncProgress("Mengimpor File Scan", `Memproses ${totalLines.toLocaleString('id-ID')} baris dari ${fileName}...`); const lockedSkus = getLockedSkus(); let validLinesRead = 0; let totalImportedUnits = 0; let lockedSkippedCount = 0; let deletedRestoredCount = 0; let activeRack = defaultRack; const CHUNK_SIZE = 2500; for (let i = 0; i < totalLines; i += CHUNK_SIZE) { const end = Math.min(i + CHUNK_SIZE, totalLines); for (let r = i; r < end; r++) { const line = lines[r].trim(); if (!line) continue; const parsed = parseSmartScanLine(line, activeRack, defaultRack); if (!parsed) continue; if (parsed.setRack) { activeRack = parsed.setRack; continue; } if (parsed.isHeader) continue; let sku = String(parsed.sku || '').trim(); let rack = String(parsed.rack || '-').trim(); let qty = Math.max(1, parseInt(parsed.qty) || 1); if (!sku) continue; if (deletedSkus.has(sku)) { deletedSkus.delete(sku); deletedRestoredCount++; } if (lockedSkus.has(sku)) { validLinesRead++; lockedSkippedCount++; continue; } validLinesRead++; totalImportedUnits += qty; rawScanRecords.push({ rack: rack || '-', sku: sku, qty: qty, scanTime: timeStr, lineNo: validLinesRead }); if (scanIndexMap.has(sku)) { const existIdx = scanIndexMap.get(sku); const item = rawScanning[existIdx]; const baseQty = Number(item.inputScanQty !== undefined ? item.inputScanQty : item.qty) || 0; markSkuScanDelta(sku, baseQty, qty); item.qty = baseQty + qty; item.inputScanQty = item.qty; item.isPureScan = true; item.scannedAfterCheck = true; item.fromCloudSync = false; item.rack = mergeRackStrings(item.rack, rack); item.scanTime = timeStr; } else { markSkuScanDelta(sku, 0, qty); rawScanning.push({ rack: rack || '-', sku: sku, qty: qty, inputScanQty: qty, isPureScan: true, scanTime: timeStr }); scanIndexMap.set(sku, rawScanning.length - 1); } } updateAsyncProgress(end, totalLines, `${end.toLocaleString('id-ID')} / ${totalLines.toLocaleString('id-ID')} baris`); await new Promise(res => setTimeout(res, 0)); } hideAsyncProgress(); if (validLinesRead === 0) { showToast("Tidak ada data SKU valid yang ditemukan pada file.", "error"); return; } if (deletedRestoredCount > 0) saveDeletedSkus();
+        let isImportingScanFile = false;
+        async function executeFileImport() { if (isImportingScanFile) return; document.getElementById('importConfirmModal').classList.add('hidden'); if (!pendingImportFile) return; isImportingScanFile = true; const file = pendingImportFile; pendingImportFile = null; const fileName = file.name; const timeStr = getCurrentFormattedDate(); const reader = new FileReader(); const fileNameNoExt = fileName.replace(/\.[^/.]+$/, "").toUpperCase(); const defaultRack = (fileNameNoExt && fileNameNoExt.length <= 15) ? fileNameNoExt : '-'; reader.onload = async function(evt) { try { let text = evt.target.result || ''; text = text.replace(/^\uFEFF/, '').replace(/\0/g, '').replace(/\r?\n\s*,/g, ',').replace(/"/g, ''); if (!text.trim()) { showToast("File kosong!", "warning"); return; } const lines = text.split(/\r?\n/); const totalLines = lines.length; showAsyncProgress("Mengimpor File Scan", `Memproses ${totalLines.toLocaleString('id-ID')} baris dari ${fileName}...`); const lockedSkus = getLockedSkus(); let validLinesRead = 0; let totalImportedUnits = 0; let lockedSkippedCount = 0; let deletedRestoredCount = 0; let activeRack = defaultRack; const CHUNK_SIZE = 2500; for (let i = 0; i < totalLines; i += CHUNK_SIZE) { const end = Math.min(i + CHUNK_SIZE, totalLines); for (let r = i; r < end; r++) { const line = lines[r].trim(); if (!line) continue; const parsed = parseSmartScanLine(line, activeRack, defaultRack); if (!parsed) continue; if (parsed.setRack) { activeRack = parsed.setRack; continue; } if (parsed.isHeader) continue; let sku = String(parsed.sku || '').trim(); let rack = String(parsed.rack || '-').trim(); let qty = Math.max(1, parseInt(parsed.qty) || 1); if (!sku) continue; if (deletedSkus.has(sku)) { deletedSkus.delete(sku); deletedRestoredCount++; } if (lockedSkus.has(sku)) { validLinesRead++; lockedSkippedCount++; continue; } validLinesRead++; totalImportedUnits += qty; rawScanRecords.push({ rack: rack || '-', sku: sku, qty: qty, scanTime: timeStr, lineNo: validLinesRead }); if (scanIndexMap.has(sku)) { const existIdx = scanIndexMap.get(sku); const item = rawScanning[existIdx]; const baseQty = Number(item.inputScanQty !== undefined ? item.inputScanQty : item.qty) || 0; markSkuScanDelta(sku, baseQty, qty); item.qty = baseQty + qty; item.inputScanQty = item.qty; item.isPureScan = true; item.scannedAfterCheck = true; item.fromCloudSync = false; item.rack = mergeRackStrings(item.rack, rack); item.scanTime = timeStr; } else { markSkuScanDelta(sku, 0, qty); rawScanning.push({ rack: rack || '-', sku: sku, qty: qty, inputScanQty: qty, isPureScan: true, scanTime: timeStr }); scanIndexMap.set(sku, rawScanning.length - 1); } } updateAsyncProgress(end, totalLines, `${end.toLocaleString('id-ID')} / ${totalLines.toLocaleString('id-ID')} baris`); await new Promise(res => setTimeout(res, 0)); } hideAsyncProgress(); if (validLinesRead === 0) { showToast("Tidak ada data SKU valid yang ditemukan pada file.", "error"); return; } if (deletedRestoredCount > 0) saveDeletedSkus();
                 const fileHashToSave = pendingImportHash || computeScanContentHash(text);
                 importedScanFiles.unshift({ fileName: fileName, fileSize: file.size, contentHash: fileHashToSave, importedAt: timeStr, rowCount: validLinesRead, totalUnits: totalImportedUnits });
                 if (importedScanFiles.length > 200) importedScanFiles.pop();
                 saveImportedScanFiles();
-                lastLocalEditAt = Date.now(); rebuildScanRecordsMap(); recordActivity('IMPORT_SCAN_TXT', fileName, `Import "${fileName}": ${validLinesRead.toLocaleString('id-ID')} baris diproses (+${totalImportedUnits.toLocaleString('id-ID')} unit)`, 'PETUGAS'); processToPOS(); renderActiveTabUI(); await saveToLocalStorage(true, false); const uniqueSkuCount = rawScanning.length; const extraInfo = [deletedRestoredCount > 0 ? `${deletedRestoredCount} SKU dipulihkan dari daftar hapus` : '', lockedSkippedCount > 0 ? `${lockedSkippedCount} baris dilewati (sudah TALLY/DONE SC)` : ''].filter(Boolean).join(', '); showToast(`Berhasil impor "${fileName}"!\n${validLinesRead.toLocaleString('id-ID')} baris scan diproses menjadi ${uniqueSkuCount.toLocaleString('id-ID')} SKU terakumulasi (Total: ${totalImportedUnits.toLocaleString('id-ID')} unit fisik)${extraInfo ? ' — ' + extraInfo : ''}.`, 'success'); } catch (err) { hideAsyncProgress(); showToast(`Gagal memproses file: ${err.message}`, 'error'); } finally { cancelFileImport(); } }; reader.onerror = function() { hideAsyncProgress(); showToast("Gagal membaca file!", "error"); cancelFileImport(); }; reader.readAsText(file); }
+                lastLocalEditAt = Date.now(); rebuildScanRecordsMap(); recordActivity('IMPORT_SCAN_TXT', fileName, `Import "${fileName}": ${validLinesRead.toLocaleString('id-ID')} baris diproses (+${totalImportedUnits.toLocaleString('id-ID')} unit)`, 'PETUGAS'); processToPOS(); renderActiveTabUI(); await saveToLocalStorage(true, false); const uniqueSkuCount = rawScanning.length; const extraInfo = [deletedRestoredCount > 0 ? `${deletedRestoredCount} SKU dipulihkan dari daftar hapus` : '', lockedSkippedCount > 0 ? `${lockedSkippedCount} baris dilewati (sudah TALLY/DONE SC)` : ''].filter(Boolean).join(', '); showToast(`Berhasil impor "${fileName}"!\n${validLinesRead.toLocaleString('id-ID')} baris scan diproses menjadi ${uniqueSkuCount.toLocaleString('id-ID')} SKU terakumulasi (Total: ${totalImportedUnits.toLocaleString('id-ID')} unit fisik)${extraInfo ? ' — ' + extraInfo : ''}.`, 'success'); } catch (err) { hideAsyncProgress(); showToast(`Gagal memproses file: ${err.message}`, 'error'); } finally { isImportingScanFile = false; cancelFileImport(); } }; reader.onerror = function() { isImportingScanFile = false; hideAsyncProgress(); showToast("Gagal membaca file!", "error"); cancelFileImport(); }; reader.readAsText(file); }
         async function uploadMasterInBatches() {
             const icon = document.getElementById('syncStatusIcon');
             const label = document.getElementById('syncTextLabel');
@@ -7496,9 +7809,28 @@
                 recordActivity('IMPORT_MASTER', `${totalSkuCount.toLocaleString('id-ID')} SKU`, `Upload Tarikan Data POS ke Sheet MASTER_${currentStore} berhasil (${totalSkuCount.toLocaleString('id-ID')} SKU, Total Sys: ${totalMasterSysUnits.toLocaleString('id-ID')} unit)`, 'PETUGAS');
                 extractAndSaveMasterUpdateInfo(activityLogs.slice(0, 5), currentStore);
                 const logsToSend = pendingLogQueue.length > 0 ? [...pendingLogQueue] : [];
-                const syncAllRes = await postToCloudWithMetaAsync(buildSaveAllDataPayload(logsToSend));
+                const masterSyncPayload = buildSaveAllDataPayload(logsToSend);
+                lastTransmittedSyncId = (masterSyncPayload && masterSyncPayload.syncId) ? masterSyncPayload.syncId : '';
+                const syncAllRes = await postToCloudWithMetaAsync(masterSyncPayload);
                 if (!syncAllRes.ok) throw new Error("Gagal menyinkronkan ringkasan POS & Log ke Cloud");
-                if (!syncAllRes.opaque && logsToSend.length > 0) pendingLogQueue = pendingLogQueue.slice(logsToSend.length);
+                if (masterSyncPayload && masterSyncPayload.scanDeltas) {
+                    if (!syncAllRes.opaque) {
+                        Object.keys(masterSyncPayload.scanDeltas).forEach(k => {
+                            const sentDelta = Number(masterSyncPayload.scanDeltas[k]) || 0;
+                            if (sentDelta > 0 && pendingScanDeltas.has(k)) {
+                                const rem = (pendingScanDeltas.get(k) || 0) - sentDelta;
+                                if (rem > 0) pendingScanDeltas.set(k, rem);
+                                else pendingScanDeltas.delete(k);
+                            }
+                        });
+                    } else {
+                        Object.keys(masterSyncPayload.scanDeltas).forEach(k => {
+                            if ((Number(masterSyncPayload.scanDeltas[k]) || 0) > 0) sentUnconfirmedDeltaSkus.add(k);
+                        });
+                    }
+                    persistDirtySyncState();
+                }
+                if (!syncAllRes.opaque && logsToSend.length > 0) { pendingLogQueue = pendingLogQueue.slice(logsToSend.length); savePendingLogQueue(); }
                 lastMasterUploadFinishedAt = Date.now();
                 if (icon) icon.className = "fa-solid fa-cloud-check text-emerald-400";
                 if (label) label.innerText = "Live Sync";
@@ -7536,6 +7868,7 @@
             if (res && res.ok) {
                 if (!res.opaque && fromPending) {
                     pendingLogQueue = pendingLogQueue.slice(pendingCount);
+                    savePendingLogQueue();
                 }
                 if (res.opaque) {
                     showToast(`Log aktivitas cabang ${reqStore} terkirim (mode background); antrean lokal tetap dijaga hingga sinkron penuh.`, "info");
